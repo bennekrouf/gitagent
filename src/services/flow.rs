@@ -550,6 +550,9 @@ struct ReleaseFindings {
     upstream: git::Upstream,
     /// See `git::unpushed_release_tag`.
     unpushed_tag: Option<String>,
+    /// The tracked branch, when all it lacks is release-notes commits made
+    /// here — see `unpushed_notes`.
+    unpushed_notes: Option<String>,
 }
 
 fn unpushed_release_message(tag: &str, tracking: &str, behind: usize) -> String {
@@ -669,6 +672,17 @@ pub(crate) fn autostash_remedy(target: &str) -> Remedy {
         "git",
         &["merge", "--ff-only", "--autostash", target],
     )
+}
+
+/// Sends the release-notes commits to `tracking` (`origin/main`), naming the
+/// branch so `push.default` has no say in where they go.
+fn push_notes_remedy(tracking: &str) -> Option<Remedy> {
+    let (remote, branch) = tracking.split_once('/')?;
+    Some(Remedy::new(
+        "Push the release notes, and release again",
+        "git",
+        &["push", remote, &format!("HEAD:{branch}")],
+    ))
 }
 
 fn rename_remedy(branch: &str, new: &str) -> Remedy {

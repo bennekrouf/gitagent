@@ -17,6 +17,14 @@ build or packaging work say so rather than being hidden: the version numbers a
 user sees in the update prompt should all be accounted for. 0.1.5 and 0.1.6
 were never released.
 
+## [Unreleased]
+
+### Fixed
+
+- A release script that insists your branch match origin no longer leaves you
+  stuck after GitAgent has committed the release notes: the failed step now
+  offers to push them and release again.
+
 ## [0.1.203] - 2026-11-29
 
 ### Fixed

@@ -164,8 +164,10 @@ pub(super) async fn run_script(
         git::run_shell_streaming(repo, &command, node.setting("stdin"), on_line).await;
     if !ok {
         let found = if release {
+            let upstream = git::upstream(repo).await;
             ReleaseFindings {
-                upstream: git::upstream(repo).await,
+                unpushed_notes: unpushed_notes(repo, &upstream).await,
+                upstream,
                 unpushed_tag: if push_rejected(&output) {
                     git::unpushed_release_tag(repo).await
                 } else {
@@ -293,6 +295,47 @@ pub(super) async fn released_already(repo: &str) -> Option<String> {
     (!tag.is_empty() && since == 0).then_some(tag)
 }
 
+/// Whether this copy has commits `upstream` lacks, every one of them
+/// GitAgent's own release notes.
+async fn only_own_notes(repo: &str, upstream: &str) -> bool {
+    let range = format!("{upstream}..HEAD");
+    git::run(repo, "git", &["log", "--format=%s", &range])
+        .await
+        .is_ok_and(|out| {
+            let mut subjects = out.lines().filter(|l| !l.trim().is_empty()).peekable();
+            subjects.peek().is_some()
+                && subjects.all(|s| s.trim() == crate::services::notes::COMMIT_MESSAGE)
+        })
+}
+
+/// The tracked branch's name when it has nothing this copy lacks, and lacks
+/// only release notes committed here.
+pub(super) async fn unpushed_notes(repo: &str, upstream: &git::Upstream) -> Option<String> {
+    if *upstream != git::Upstream::UpToDate || !only_own_notes(repo, "@{u}").await {
+        return None;
+    }
+    let tracking = git::run(
+        repo,
+        "git",
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .await
+    .ok()?;
+    Some(tracking.trim().to_string())
+}
+
+/// Whether a script stopped over this copy and `tracking` differing: the
+/// reason it gave names that branch. A script that marks no reason is read
+/// whole.
+fn refused_over(output: &str, tracking: &str) -> bool {
+    let reasons = super::stop_reasons(output);
+    if reasons.is_empty() {
+        output.contains(tracking)
+    } else {
+        reasons.iter().any(|r| r.contains(tracking))
+    }
+}
+
 /// When the only commits this copy has that `upstream` lacks are GitAgent's
 /// own release-notes commits — written moments ago, never pushed, with a pull
 /// request merged on the forge meanwhile — sorts them out without a person:
@@ -305,17 +348,7 @@ pub(super) async fn released_already(repo: &str) -> Option<String> {
 /// `Err` with a sentence for the person when putting them back clashed —
 /// undone, nothing changed.
 pub(crate) async fn settle_own_notes(repo: &str, upstream: &str) -> Result<Option<String>, String> {
-    let range = format!("{upstream}..HEAD");
-    let ours = git::run(repo, "git", &["log", "--format=%s", &range])
-        .await
-        .map(|out| {
-            let subjects: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-            !subjects.is_empty()
-                && subjects
-                    .iter()
-                    .all(|s| s.trim() == crate::services::notes::COMMIT_MESSAGE)
-        })
-        .unwrap_or(false);
+    let ours = only_own_notes(repo, upstream).await;
     let clean = git::run(
         repo,
         "git",
@@ -523,6 +556,24 @@ pub(super) fn script_failure(
             message: stopped(command, &output),
             remedies: pull_remedy(&output),
         };
+    }
+
+    // GitAgent commits the notes without pushing them, and a script may insist
+    // that the branch match origin exactly.
+    if let Some(tracking) = &found.unpushed_notes {
+        if refused_over(&output, tracking) {
+            if let Some(remedy) = push_notes_remedy(tracking) {
+                return StepFailure {
+                    message: format!(
+                        "{}\n\nThe release notes are committed here but not on {tracking} \
+                         yet, and they are all it lacks. Push them, and the release runs \
+                         again.",
+                        stopped(command, &output)
+                    ),
+                    remedies: vec![remedy],
+                };
+            }
+        }
     }
 
     let wants_notes = output.contains("--no-notes") && !command.contains("--no-notes");

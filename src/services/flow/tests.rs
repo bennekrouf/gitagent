@@ -125,6 +125,7 @@ fn behind(n: usize) -> ReleaseFindings {
             ahead: 0,
         },
         unpushed_tag: None,
+        unpushed_notes: None,
     }
 }
 
@@ -832,6 +833,66 @@ fn green_pending_or_no_checks_let_a_release_through() {
     ] {
         assert_eq!(checks::red_reason("#64", None, &rollup), None, "{rollup}");
     }
+}
+
+#[test]
+fn a_release_refused_over_unpushed_notes_offers_to_push_them() {
+    let found = ReleaseFindings {
+        unpushed_notes: Some("origin/main".into()),
+        ..ReleaseFindings::default()
+    };
+    let refused = "❌ main is not in step with origin/main — pull or push first\n";
+    let failure = script_failure("./scripts/release.sh", refused.into(), &found);
+    assert_eq!(failure.remedies.len(), 1);
+    let fix = &failure.remedies[0];
+    assert_eq!(fix.args, ["push", "origin", "HEAD:main"]);
+    assert!(fix.retry_after, "the release runs again once pushed");
+    assert_eq!(
+        failure_summary(&failure.message),
+        "main is not in step with origin/main — pull or push first"
+    );
+
+    let other = "Comparing with origin/main\n❌ Tag v1 already exists\n";
+    assert!(script_failure("./scripts/release.sh", other.into(), &found)
+        .remedies
+        .is_empty());
+}
+
+#[tokio::test]
+async fn only_notes_commits_that_origin_lacks_count_as_unpushed_notes() {
+    let root = std::env::temp_dir().join(format!("gitagent-unpushed-notes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let commit = |subject: &str| git(&["commit", "-q", "--allow-empty", "-m", subject]);
+    git(&["init", "-q", "-b", "main"]);
+    commit("first");
+    // A branch of this repository stands in for origin's.
+    git(&["branch", "base"]);
+    git(&["branch", "-q", "--set-upstream-to=base"]);
+    let repo = root.to_str().unwrap();
+    let found = || checks::unpushed_notes(repo, &git::Upstream::UpToDate);
+
+    assert_eq!(found().await, None, "nothing unpushed");
+    commit(crate::services::notes::COMMIT_MESSAGE);
+    assert_eq!(found().await.as_deref(), Some("base"));
+    commit("feat: more work");
+    assert_eq!(found().await, None, "other work is not ours to push");
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
