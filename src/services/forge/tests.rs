@@ -21,6 +21,28 @@ fn a_missing_cli_offers_its_install_where_the_platform_has_one() {
     assert_eq!(fix.is_some(), git::install_command("az").is_some());
 }
 
+/// The words the Azure CLI actually uses when a command runs before any
+/// sign-in — longer, and naming two different login commands. The reported
+/// case: the Branches panel showed this and nothing else, so the one thing
+/// worth doing was a sentence to read and retype in a terminal.
+#[test]
+fn the_full_azure_devops_sign_in_error_offers_the_button() {
+    let err = "ERROR: Before you can run Azure DevOps commands, you need to run \
+               the login command(az login if using AAD/MSA identity else az devops \
+               login if using PAT token) to setup credentials. Please see \
+               https://aka.ms/azure-devops-cli-auth for more information. while \
+               running: `az repos pr list --status all --top 200 --output json \
+               --organization https://dev.azure.com/oryxenergies --project Azure \
+               Integration Platform as a Service --repository \
+               integration_monitoring_platform --detect false`";
+    let fix = pr_list_remedy(&Forge::AzureDevOps, err).expect("a button, not a paragraph");
+    // `az login` and not `az devops login`: it finishes in the browser, where
+    // the other needs a terminal to take a token.
+    assert_eq!(fix.display, "az login");
+    assert_eq!(fix.program, "az");
+    assert_eq!(fix.args, ["login"]);
+}
+
 /// `gh auth login` needs a terminal to show its code, so no button.
 #[test]
 fn signed_out_of_github_stays_an_instruction() {

@@ -17,6 +17,16 @@ build or packaging work say so rather than being hidden: the version numbers a
 user sees in the update prompt should all be accounted for. 0.1.5 and 0.1.6
 were never released.
 
+## [Unreleased]
+
+### Added
+
+- The Branches panel now offers a **Run** button for the Azure sign-in when
+  checking pull requests fails because the Azure CLI is not signed in. The
+  panel used to print the CLI's own wall of text and leave you to retype the
+  command in a terminal; the button signs in through the browser and re-checks
+  the branches on its own. The main view already worked this way.
+
 ## [0.1.204] - 2026-12-05
 
 ### Fixed

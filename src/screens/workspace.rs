@@ -207,6 +207,8 @@ pub fn Workspace(props: WorkspaceProps) -> Element {
         use_signal(|| Option::<Result<Vec<crate::services::branches::BranchInfo>, String>>::None);
     let repo_bases = use_signal(store::load_repo_bases);
     let branches_action_error = use_signal(|| Option::<String>::None);
+    // Whether the Branches panel's fix is running, and what it last printed.
+    let branches_fix = use_signal(|| (false, String::new()));
     // Which repository and branch a delete, clean-up or create-PR is currently
     // running against, so the panel can show that row working instead of
     // looking like the click did nothing. It also holds the repository the
@@ -644,7 +646,7 @@ pub fn Workspace(props: WorkspaceProps) -> Element {
             }
         }
 
-        {dialogs::branches_dialog(repos, selected_repo, book, selected_flow, selected_pr, selected_node, running, repo_flows, branches_open, branches_data, repo_bases, branches_action_error, branches_busy, forge_map.clone(), flows.clone())}
+        {dialogs::branches_dialog(repos, selected_repo, book, selected_flow, selected_pr, selected_node, running, repo_flows, branches_open, branches_data, repo_bases, branches_action_error, branches_fix, branches_busy, forge_map.clone(), flows.clone())}
 
         if *mcp_open.read() {
             McpPanel { on_close: move |_| mcp_open.set(false) }

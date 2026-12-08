@@ -6,6 +6,7 @@ use dioxus::prelude::*;
 
 use crate::components::detail_pane::CopyButton;
 use crate::services::branches::{BranchInfo, PrState};
+use crate::services::graph::Remedy;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct BranchesPanelProps {
@@ -16,6 +17,21 @@ pub struct BranchesPanelProps {
     /// the list, rather than silently leaving the branch exactly as it was.
     #[props(default)]
     pub action_error: Option<String>,
+    /// A command that would fix `action_error`, when the app knows one.
+    ///
+    /// Signing in is the case that matters: being told the Azure CLI is not
+    /// logged in, in a panel with no way to log in, leaves the one thing worth
+    /// doing as a sentence to read and retype elsewhere.
+    #[props(default)]
+    pub action_remedy: Option<Remedy>,
+    #[props(default)]
+    pub remedy_busy: bool,
+    /// What the last run of the remedy printed. `az login` prints a device
+    /// code here when it cannot open a browser, so it has to be shown.
+    #[props(default)]
+    pub remedy_output: String,
+    #[props(default)]
+    pub on_remedy: Option<EventHandler<()>>,
     /// The branch a delete or create-PR is currently running against, if
     /// any — that row's buttons disable and show it's working instead of
     /// looking like the click did nothing.
@@ -169,7 +185,28 @@ pub fn BranchesPanel(props: BranchesPanelProps) -> Element {
 
                 div { class: "modal-body",
                     if let Some(err) = props.action_error.clone() {
-                        div { class: "pr-list-error", "{err}" }
+                        div { class: "pr-list-error",
+                            "{err}"
+                            if let (Some(fix), Some(on_remedy)) =
+                                (props.action_remedy.clone(), props.on_remedy)
+                            {
+                                div { class: "remedy pr-list-fix",
+                                    div { class: "remedy-main",
+                                        div { class: "remedy-label", "{fix.label}" }
+                                        code { class: "remedy-cmd", "{fix.display}" }
+                                    }
+                                    button {
+                                        class: "btn btn-primary",
+                                        disabled: props.remedy_busy,
+                                        onclick: move |_| on_remedy.call(()),
+                                        if props.remedy_busy { "Running…" } else { "Run" }
+                                    }
+                                }
+                            }
+                            if !props.remedy_output.is_empty() {
+                                pre { class: "remedy-out pr-list-fix-out", "{props.remedy_output}" }
+                            }
+                        }
                     }
                     if let Some(note) = props.held_by.clone() {
                         div { class: "branches-cleanup branches-worth-pr", "{note}" }
