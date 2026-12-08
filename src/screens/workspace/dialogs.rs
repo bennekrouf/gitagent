@@ -193,6 +193,7 @@ pub(super) fn branches_dialog(
     mut branches_data: Signal<Option<Result<Vec<crate::services::branches::BranchInfo>, String>>>,
     repo_bases: Signal<RepoBases>,
     mut branches_action_error: Signal<Option<String>>,
+    mut branches_fix: Signal<(bool, String)>,
     mut branches_busy: Signal<Option<(String, String)>>,
     forge_map: BTreeMap<String, Forge>,
     _flows: FlowBook,
@@ -251,6 +252,46 @@ pub(super) fn branches_dialog(
                         repo_label,
                         branches: branches_data.read().clone(),
                         action_error: branches_action_error.read().clone(),
+                        action_remedy: branches_action_error
+                            .read()
+                            .as_deref()
+                            .and_then(|e| crate::services::forge::pr_list_remedy(&forge, e)),
+                        remedy_busy: branches_fix.read().0,
+                        remedy_output: branches_fix.read().1.clone(),
+                        on_remedy: {
+                            let repo = repo.clone();
+                            let forge = forge.clone();
+                            let reload = reload.clone();
+                            move |_| {
+                                let Some(fix) = branches_action_error
+                                    .read()
+                                    .as_deref()
+                                    .and_then(|e| crate::services::forge::pr_list_remedy(&forge, e))
+                                else {
+                                    return;
+                                };
+                                let repo = repo.clone();
+                                branches_fix.set((true, String::new()));
+                                let mut reload_after = reload.clone();
+                                spawn(async move {
+                                    let (ok, output) = crate::services::git::run_streaming(
+                                        &fix.program,
+                                        &fix.args,
+                                        Some(&repo),
+                                        "",
+                                        &mut |_| {},
+                                    )
+                                    .await;
+                                    branches_fix.set((false, output));
+                                    if ok {
+                                        // Signed in, so the question the panel
+                                        // could not answer can be asked again.
+                                        branches_action_error.set(None);
+                                        reload_after();
+                                    }
+                                });
+                            }
+                        },
                         busy: branches_busy
                             .read()
                             .as_ref()
