@@ -677,22 +677,42 @@ jobs:
           WIN_EXE="gitagent-setup.exe"
           LINUX_TGZ="gitagent-linux-x86_64.tar.gz"
 
-          sha() { [ -n "$1" ] && [ -f "release/$1" ] && sha256sum "release/$1" | awk '{print $1}' || echo ""; }
-
-          cat > release/latest.json <<EOF
-          {
-            "name": "gitagent",
-            "version": "$VER",
-            "tag": "$TAG",
-            "released_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            "platforms": {
-              "macos":   { "dmg":    { "url": "$BASE/$MAC_DMG",   "sha256": "$(sha "$MAC_DMG")"   } },
-              "windows": { "exe_or_msi": { "url": "$BASE/$WIN_EXE", "sha256": "$(sha "$WIN_EXE")" } },
-              "linux":   { "tarball": { "url": "$BASE/$LINUX_TGZ", "sha256": "$(sha "$LINUX_TGZ")" } }
-            }
+          # A platform is listed only when its build is really here. Listing
+          # one that is not publishes a download that 404s, and a digest of ""
+          # — which the app reads as "no digest", so it drops its
+          # "Install & restart" button back to a plain "Download" pointing at
+          # the missing file. That is what v0.1.206 shipped when the macOS job
+          # was cancelled and this step wrote its entry anyway.
+          platforms='{}'
+          add() { # add <os> <format> <file>
+            if [ -n "$3" ] && [ -f "release/$3" ]; then
+              platforms=$(jq -n \
+                --argjson p "$platforms" \
+                --arg os "$1" --arg fmt "$2" \
+                --arg url "$BASE/$3" \
+                --arg sha "$(sha256sum "release/$3" | awk '{print $1}')" \
+                '$p + {($os): {($fmt): {url: $url, sha256: $sha}}}')
+            else
+              echo "::warning::No $1 build in this run — leaving it out of latest.json."
+              MISSING="${MISSING:-} $1"
+            fi
           }
-          EOF
+          add macos   dmg         "$MAC_DMG"
+          add windows exe_or_msi  "$WIN_EXE"
+          add linux   tarball     "$LINUX_TGZ"
+
+          jq -n \
+            --arg version "$VER" --arg tag "$TAG" \
+            --arg released_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson platforms "$platforms" \
+            '{name: "gitagent", version: $version, tag: $tag,
+              released_at: $released_at, platforms: $platforms}' \
+            > release/latest.json
           cat release/latest.json
+
+          if [ -n "${MISSING:-}" ]; then
+            echo "::warning::Released without:${MISSING}. Re-run those build jobs and re-run this one to publish them."
+          fi
 
       # ── Release notes feed ─────────────────────────────────────────────────
       # CHANGELOG.md is the only place a release note is written. This turns it
