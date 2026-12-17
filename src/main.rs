@@ -23,6 +23,36 @@ use services::store;
 
 const MAIN_CSS: &str = include_str!("../assets/main.css");
 
+/// Keeps a pane resize from selecting text. A press on a divider or on the
+/// run panel's edge is cancelled in the page itself, before WebKit can start
+/// a selection — cancelling it from the event handler comes too late there —
+/// and while it is held `ga-resizing` turns selection off for the whole
+/// window, sidebar included. Anything selected by then is cleared on release.
+/// Installed once per window.
+const RESIZE_GUARD_JS: &str = "\
+    if (!window._gaResizeGuard) {\
+        window._gaResizeGuard = true;\
+        let held = false;\
+        const clear = () => { const s = window.getSelection(); if (s && !s.isCollapsed) s.removeAllRanges(); };\
+        window.addEventListener('mousedown', (e) => {\
+            if (e.button !== 0 || !(e.target instanceof Element)) return;\
+            if (!e.target.closest('.divider, .run-drawer-grip')) return;\
+            e.preventDefault();\
+            held = true;\
+            clear();\
+            document.documentElement.classList.add('ga-resizing');\
+        }, true);\
+        window.addEventListener('selectstart', (e) => { if (held) e.preventDefault(); }, true);\
+        const end = () => {\
+            if (!held) return;\
+            held = false;\
+            document.documentElement.classList.remove('ga-resizing');\
+            clear();\
+        };\
+        window.addEventListener('mouseup', end, true);\
+        window.addEventListener('blur', end);\
+    }";
+
 fn webview_data_dir() -> std::path::PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -222,6 +252,10 @@ pub fn WindowRoot(initial: Option<String>) -> Element {
              s.id='ga-css';s.textContent=`{}`;document.head.appendChild(s);}}",
             css
         ));
+    });
+
+    use_effect(move || {
+        document::eval(RESIZE_GUARD_JS);
     });
 
     use_effect(move || {

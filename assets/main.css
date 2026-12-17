@@ -1258,8 +1258,14 @@ a.btn { text-decoration: none; }
     border-radius: 2px;
     background: radial-gradient(circle, var(--text3) 1.3px, transparent 1.6px) center / 4px 7.33px repeat-y;
 }
-/* Text selection during a drag turns the whole window blue. */
-.body-dragging { user-select: none; cursor: col-resize; }
+/* Text selection during a drag turns the whole window blue. WebKit, the
+   macOS webview, only reads the prefixed property. `ga-resizing` is set on
+   the whole page while a divider or the run panel's edge is held. */
+.body-dragging { -webkit-user-select: none; user-select: none; cursor: col-resize; }
+.ga-resizing, .ga-resizing * {
+    -webkit-user-select: none !important; user-select: none !important;
+    cursor: col-resize !important;
+}
 
 /* ── Every open pull request, pick one to review ─────────────────────── */
 .pr-list-error {
@@ -1907,7 +1913,7 @@ a.pr-failed-check:hover {
 .run-drawer-grip:hover::after,
 .run-view-resizing .run-drawer-grip::after { background: var(--green); }
 /* Following the pointer, not easing after it; and no text turning blue. */
-.run-view-resizing { user-select: none; cursor: col-resize; }
+.run-view-resizing { -webkit-user-select: none; user-select: none; cursor: col-resize; }
 .run-view-resizing .run-drawer,
 .run-view-resizing .run-svg { transition: none; }
 
