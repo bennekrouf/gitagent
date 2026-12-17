@@ -533,6 +533,9 @@ fn list_arm(
         div {
             class: "divider",
             onmousedown: move |e| {
+                // Otherwise the press starts a text selection that the drag
+                // then stretches across the panes.
+                e.prevent_default();
                 drag_from.set((e.client_coordinates().x, *middle_w.read()));
                 dragging.set(2);
             },

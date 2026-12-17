@@ -17,6 +17,14 @@ build or packaging work say so rather than being hidden: the version numbers a
 user sees in the update prompt should all be accounted for. 0.1.5 and 0.1.6
 were never released.
 
+## [Unreleased]
+
+### Fixed
+
+- Dragging the bar between two panes to resize them no longer selects the
+  text of the panes as you go: the drag only resizes, in the main window and
+  in Setup alike. Selecting text with the mouse works as before.
+
 ## [0.1.207] - 2026-12-14
 
 ### Changed
