@@ -106,6 +106,9 @@ pub(super) fn flow_editor(
         div {
             class: "divider",
             onmousedown: move |e| {
+                // Otherwise the press starts a text selection that the drag
+                // then stretches across the panes.
+                e.prevent_default();
                 drag_from.set((e.client_coordinates().x, *editor_w.read()));
                 dragging.set(2);
             },

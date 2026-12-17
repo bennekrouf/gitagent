@@ -21,6 +21,9 @@ were never released.
 
 ### Fixed
 
+- Dragging the bar between two panes to resize them no longer selects the
+  text of the panes as you go: the drag only resizes, in the main window and
+  in Setup alike. Selecting text with the mouse works as before.
 - Dragging the bar between two panes, or the edge of a step's panel in the
   run view, no longer selects text across the window — the sidebar included
   — as you go: the drag only resizes, in the main window and in Setup alike.
