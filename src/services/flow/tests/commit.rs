@@ -440,3 +440,52 @@ async fn commits_made_on_base_itself_go_out_on_a_branch_of_their_own() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&origin);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_merged_branch_offers_the_way_back_to_base_and_it_loses_nothing() {
+    // The reported loop: a branch squash-merged on GitHub, still checked out,
+    // and Commit → PR stopping after Preflight with nowhere to go.
+    let root = std::env::temp_dir().join(format!(
+        "gitagent-back-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    sh(
+        &root,
+        "git init -q --bare origin.git && git init -q -b main work && cd work && \
+         git config user.name t && git config user.email t@t && \
+         git remote add origin ../origin.git && \
+         echo a > f && git add f && git commit -qm init && git push -q origin main && \
+         git checkout -qb fix && echo b > f && git commit -qam fix && git push -q origin fix && \
+         git checkout -q main && git merge -q --squash fix && git commit -qm 'fix (#1)' && \
+         git push -q origin main && git reset -q --hard HEAD~1 && git checkout -q fix",
+    );
+    let work = root.join("work");
+
+    let fix = back_to_base("main");
+    assert!(
+        fix.trusted_presses,
+        "safe enough for a trusted run to press"
+    );
+    assert!(!fix.retry_after, "nothing to retry: the scan was right");
+    let (ok, out) = crate::services::runner::press(work.to_str().unwrap(), &fix).await;
+    assert!(ok, "{out}");
+
+    assert_eq!(sh(&work, "git branch --show-current"), "main");
+    assert_eq!(
+        sh(&work, "git rev-parse HEAD"),
+        sh(&work, "git rev-parse origin/main"),
+        "main brought up to origin's, with the squashed fix"
+    );
+    assert_eq!(
+        sh(&work, "git branch --list fix"),
+        "fix",
+        "the branch is kept, for Clean up"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

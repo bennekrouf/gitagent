@@ -31,6 +31,7 @@ fn remedy(once_resolved: bool) -> Remedy {
         failed: false,
         once_resolved,
         starts: None,
+        trusted_presses: false,
     }
 }
 

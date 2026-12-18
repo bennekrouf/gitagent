@@ -770,3 +770,68 @@ async fn commits_that_change_something_are_still_counted() {
     let _ = std::fs::remove_dir_all(&repo);
     assert!(n > 0, "g is new on the branch");
 }
+
+/// A branch squash-merged into `main`, still checked out, with `main` moved
+/// on by `after_merge` since. Returns its path.
+#[cfg(unix)]
+fn squash_merged_repo(after_merge: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "gitagent-squashed-{}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let script = format!(
+        "git init -q -b main && git config user.name t && git config user.email t@t && \
+         echo a > f && git add f && git commit -qm init && \
+         git checkout -qb fix && echo b > f && git commit -qam one && \
+         echo c > g && git add g && git commit -qm two && \
+         git checkout -q main && git merge -q --squash fix && git commit -qm 'fix (#1)' && \
+         {after_merge} true && git checkout -q fix"
+    );
+    let out = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    root
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_squash_merged_branch_is_not_offered_a_pull_request_again() {
+    // The reported loop: Push & open PR on a branch whose pull request was
+    // squash-merged, and every run stopping after Preflight.
+    let repo = squash_merged_repo("");
+    let n = unmerged_commits(repo.to_str().unwrap(), "main").await;
+    let _ = std::fs::remove_dir_all(&repo);
+    assert_eq!(n, 0, "main already holds everything on the branch");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_squash_merged_branch_stays_merged_once_the_base_moves_on() {
+    let repo = squash_merged_repo("echo d > h && git add h && git commit -qm later &&");
+    let n = unmerged_commits(repo.to_str().unwrap(), "main").await;
+    let _ = std::fs::remove_dir_all(&repo);
+    assert_eq!(n, 0, "a later commit on main adds nothing the branch has");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn work_added_after_a_squash_merge_is_still_counted() {
+    let repo = squash_merged_repo("git checkout -q fix && echo e > k && git add k && git commit -qm new && git checkout -q main &&");
+    let n = unmerged_commits(repo.to_str().unwrap(), "main").await;
+    let _ = std::fs::remove_dir_all(&repo);
+    assert!(n > 0, "k is on the branch only");
+}

@@ -15,7 +15,7 @@
 
 use super::flow::{self, StepFailure, StepOutcome};
 use super::flowdef::FlowBook;
-use super::graph::{Graph, NodeKind, NodeSpec, NodeStatus, ProposalItem, RunState, Step};
+use super::graph::{Graph, NodeKind, NodeSpec, NodeStatus, ProposalItem, Remedy, RunState, Step};
 use super::llm::LlmConfig;
 use super::{busy, forge, git, live, probe, release, store, trusted};
 use crate::telemetry;
@@ -176,6 +176,63 @@ pub fn settle(
             entry.remedies = failure.remedies;
             // A failure stays local: only what depends on this node is blocked.
             state.propagate_block(graph);
+        }
+    }
+}
+
+/// The way on a trusted run presses itself on `node`, now settled green with
+/// nothing to do — see `Remedy::trusted_presses` — with its place among the
+/// step's buttons. `None` once pressed, or when there is none.
+pub fn trusted_press(state: &RunState, node: &str) -> Option<(usize, Remedy)> {
+    if state.status(node) != NodeStatus::Skipped {
+        return None;
+    }
+    state
+        .runs
+        .get(node)?
+        .remedies
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.trusted_presses && !r.done && !r.running && !r.failed)
+        .map(|(i, r)| (i, r.clone()))
+}
+
+/// Runs `remedy` in `repo`: whether it worked, and what it printed.
+pub async fn press(repo: &str, remedy: &Remedy) -> (bool, String) {
+    let args: Vec<&str> = remedy.args.iter().map(String::as_str).collect();
+    match git::run(repo, &remedy.program, &args).await {
+        Ok(out) => (
+            true,
+            if out.trim().is_empty() {
+                "done".into()
+            } else {
+                out
+            },
+        ),
+        Err(e) => (false, e),
+    }
+}
+
+/// Writes what pressing `node`'s button `index` gave into the run, saying
+/// who pressed it, as an approval answered by trust says it.
+pub fn pressed(
+    state: &mut RunState,
+    node: &str,
+    index: usize,
+    (ok, output): (bool, String),
+    by: &str,
+) {
+    let Some(run) = state.runs.get_mut(node) else {
+        return;
+    };
+    if let Some(r) = run.remedies.get_mut(index) {
+        r.running = false;
+        r.done = ok;
+        r.failed = !ok;
+        r.output = output;
+        if ok {
+            run.log = format!("{}\n\n{}: pressed by {by}.", run.log, r.label);
+            run.summary = format!("{} \u{2014} done by {by}", r.label);
         }
     }
 }
@@ -647,6 +704,14 @@ impl Run {
             })
             .await;
             settle(&mut self.state, &self.graph, &node.id, result);
+            if self.trusted || store::trust_all() {
+                if let Some((index, remedy)) = trusted_press(&self.state, &node.id) {
+                    let by = trusted::approver(store::trust_all());
+                    let result = press(&self.repo, &remedy).await;
+                    pressed(&mut self.state, &node.id, index, result, by);
+                    self.approved_by_trust.push(remedy.label.clone());
+                }
+            }
         }
         (self.progress)(Progress::Settled(node, &self.state));
     }
@@ -655,6 +720,36 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trusted_run_presses_only_a_way_on_marked_safe_and_only_once() {
+        let mut s = RunState::default();
+        s.set_status("scan", NodeStatus::Skipped);
+        let run = s.runs.entry("scan".into()).or_default();
+        run.remedies
+            .push(crate::services::graph::Remedy::new("Other", "true", &[]));
+        assert_eq!(trusted_press(&s, "scan"), None, "not marked safe");
+
+        let mut back = crate::services::graph::Remedy::new("Back to main and pull", "true", &[]);
+        back.trusted_presses = true;
+        s.runs.get_mut("scan").unwrap().remedies.push(back);
+        let (index, found) = trusted_press(&s, "scan").expect("offered");
+        assert_eq!((index, found.label.as_str()), (1, "Back to main and pull"));
+
+        pressed(&mut s, "scan", index, (true, "done".into()), "Trust all");
+        assert_eq!(trusted_press(&s, "scan"), None, "pressed once, not again");
+        assert!(s.runs["scan"].summary.contains("done by Trust all"));
+    }
+
+    #[test]
+    fn a_way_on_is_not_pressed_on_a_step_that_did_not_stop_green() {
+        let mut s = RunState::default();
+        s.set_status("scan", NodeStatus::Failed);
+        let mut back = crate::services::graph::Remedy::new("Back", "true", &[]);
+        back.trusted_presses = true;
+        s.runs.get_mut("scan").unwrap().remedies.push(back);
+        assert_eq!(trusted_press(&s, "scan"), None);
+    }
 
     #[test]
     fn a_missing_repo_is_named_in_english() {

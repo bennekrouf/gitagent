@@ -394,12 +394,48 @@ async fn unmerged_commits(repo: &str, base: &str) -> usize {
 
 /// Whether a pull request from HEAD into `reference` would change no file:
 /// what the branch did since the two parted (the diff a pull request shows)
-/// is empty. False when git cannot say, so the commits are counted as before.
+/// is empty, or `reference` already holds all of it. False when git cannot
+/// say, so the commits are counted as before.
 async fn changes_nothing(repo: &str, reference: &str) -> bool {
     let range = format!("{reference}...HEAD");
-    git::run(repo, "git", &["diff", "--quiet", &range, "--"])
+    if git::run(repo, "git", &["diff", "--quiet", &range, "--"])
         .await
         .is_ok()
+    {
+        return true;
+    }
+    already_in(repo, reference).await
+}
+
+/// Whether merging HEAD into `reference` would leave it exactly as it is.
+///
+/// A squash merge: the base gets one new commit with the branch's changes,
+/// not the branch's own commits, so git still counts them as unmerged and
+/// the diff since the two parted still shows them. The branch stayed
+/// checked out read "needs a PR" and offered Push & open PR, for a run that
+/// could only find it already merged. Merged in memory, with the base moved
+/// on since or not, the result is the base's own tree. A merge that
+/// conflicts, or a git too old for `merge-tree --write-tree`, says no.
+async fn already_in(repo: &str, reference: &str) -> bool {
+    let Ok(merged) = git::run(
+        repo,
+        "git",
+        &["merge-tree", "--write-tree", reference, "HEAD"],
+    )
+    .await
+    else {
+        return false;
+    };
+    let Ok(tree) = git::run(
+        repo,
+        "git",
+        &["rev-parse", &format!("{reference}^{{tree}}")],
+    )
+    .await
+    else {
+        return false;
+    };
+    merged.lines().next().map(str::trim) == Some(tree.trim())
 }
 
 /// How far the checked-out branch and its upstream have diverged. `(0, 0)`

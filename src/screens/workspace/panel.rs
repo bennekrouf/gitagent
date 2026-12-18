@@ -116,7 +116,15 @@ pub(super) fn use_auto_open(p: Panel) {
         let Some(state) = states.get(&key) else {
             return;
         };
-        let Some((step, at)) = state.newest_for_a_person() else {
+        // A run that ended with nothing to do opens the step that said so:
+        // its reason ("already merged in #260, switch to main") is the whole
+        // answer, and left closed the map shows only a green Preflight and
+        // nothing after it, as if the run had stalled.
+        let Some((step, at)) = state.newest_for_a_person().or_else(|| {
+            (phase_of(state) == Phase::Nothing)
+                .then(|| state.newest_nothing_to_do())
+                .flatten()
+        }) else {
             return;
         };
         let this = (state.run, step.clone(), at);

@@ -185,6 +185,10 @@ pub(super) fn flow_run(states: &States, repo: &str, flow: &str, graph: &Graph) -
             .newest_for_a_person()
             .map(|(id, _)| id)
             .unwrap_or_default(),
+        Phase::Nothing => state
+            .newest_nothing_to_do()
+            .map(|(id, _)| id)
+            .unwrap_or_default(),
         _ => String::new(),
     };
     let title = graph
@@ -204,6 +208,7 @@ pub(super) fn flow_run(states: &States, repo: &str, flow: &str, graph: &Graph) -
     let note = match phase {
         Phase::NeedsApproval => format!("needs you \u{00b7} {title}"),
         Phase::Failed => format!("failed \u{00b7} {title}"),
+        Phase::Nothing if !step.is_empty() => format!("nothing to do \u{00b7} {title}"),
         Phase::Running => format!("running \u{00b7} {settled}/{}", graph.nodes.len()),
         other => other.note().to_string(),
     };

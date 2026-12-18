@@ -190,6 +190,26 @@ fn commits_after_merge(branch: &str, base: &str, merged: &MergedBranch, new: &st
     }
 }
 
+/// Back to `base`, brought up to origin's, for a branch already merged with
+/// nothing on it since: the one place left to carry on from. Loses nothing —
+/// the tree is clean, the branch's work is in `base`, the branch itself is
+/// kept, and the pull only fast-forwards — so a trusted run presses it.
+pub(super) fn back_to_base(base: &str) -> Remedy {
+    let script = r#"git fetch origin "$1" && git switch "$1" && git merge --ff-only "origin/$1""#;
+    Remedy {
+        display: format!(
+            "git fetch origin {base} && git switch {base} && git merge --ff-only origin/{base}"
+        ),
+        retry_after: false,
+        trusted_presses: true,
+        ..Remedy::new(
+            &format!("Back to {base} and pull"),
+            "sh",
+            &["-c", script, "sh", base],
+        )
+    }
+}
+
 pub(super) async fn scan(repo: &str, state: &RunState) -> Result<StepOutcome, StepFailure> {
     let branch = git::current_branch(repo).await?;
     let changes = git::status(repo).await?;
@@ -208,12 +228,16 @@ pub(super) async fn scan(repo: &str, state: &RunState) -> Result<StepOutcome, St
 
     if changes.is_empty() {
         if let Some(merged) = &merged {
-            return Ok(StepOutcome::nothing(format!(
-                "No changes in the working tree, and {branch} was already merged in #{} \
-                 — nothing to commit. Switch to {} and pull to carry on from there.",
-                merged.number,
-                state.artifact("base"),
-            )));
+            let base = state.artifact("base");
+            return Ok(StepOutcome {
+                remedies: vec![back_to_base(base)],
+                ..StepOutcome::nothing(format!(
+                    "No changes in the working tree, and {branch} was already merged in #{} \
+                     — nothing to commit. Go back to {base} and pull it below, to carry on \
+                     from there; {branch} stays for Clean up in Branches.",
+                    merged.number,
+                ))
+            });
         }
         // A clean tree isn't necessarily nothing to do — a commit made
         // outside GitAgent (or by a previous run) can already sit ahead of
