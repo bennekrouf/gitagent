@@ -56,6 +56,9 @@ pub struct PrBrief {
     /// are any. What "checks running" meant for an hour on end when no
     /// macOS runner came: nothing was running at all.
     pub waiting: Option<Waiting>,
+    /// Checks a runner is working on now, by name, once each — what
+    /// "checks running" is about, said: "test (ubuntu-latest)".
+    pub running: Vec<String>,
 }
 
 /// Checks queued on the forge that have not started.
@@ -101,6 +104,49 @@ pub fn waited(d: chrono::Duration) -> String {
             let days = secs / 86400;
             format!("{days} day{}", if days == 1 { "" } else { "s" })
         }
+    }
+}
+
+/// A check's own name, without the caller's prefix a reusable workflow
+/// puts before it: "ci / test (macos-latest)" is the test, not a "ci" check.
+pub fn job_name(name: &str) -> &str {
+    name.rsplit(" / ").next().unwrap_or(name).trim()
+}
+
+impl PrBrief {
+    /// "test (ubuntu-latest) +1 running · 1 queued" for checks still going,
+    /// in place of "checks running". `None` when nothing is known by name.
+    pub fn pending_note(&self) -> Option<String> {
+        let mut parts = vec![];
+        if let Some(first) = self.running.first() {
+            let more = self.running.len() - 1;
+            parts.push(if more == 0 {
+                format!("{} running", job_name(first))
+            } else {
+                format!("{} +{more} running", job_name(first))
+            });
+        }
+        if let Some(w) = &self.waiting {
+            parts.push(format!("{} queued", w.names.len()));
+        }
+        (!parts.is_empty()).then(|| parts.join(" \u{00b7} "))
+    }
+
+    /// Every check still going, by its own name, for a tooltip.
+    pub fn pending_detail(&self) -> String {
+        let mut lines: Vec<String> = self
+            .running
+            .iter()
+            .map(|n| format!("{} \u{2014} running", job_name(n)))
+            .collect();
+        if let Some(w) = &self.waiting {
+            lines.extend(
+                w.names
+                    .iter()
+                    .map(|n| format!("{} \u{2014} queued, not started", job_name(n))),
+            );
+        }
+        lines.join("\n")
     }
 }
 
@@ -617,6 +663,7 @@ mod default_pr_tests {
             head: String::new(),
             failed: vec![],
             waiting: None,
+            running: vec![],
         }
     }
 

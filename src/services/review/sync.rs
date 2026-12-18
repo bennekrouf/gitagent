@@ -464,9 +464,14 @@ pub(super) async fn checks_pending(repo: &str, number: &str, hold: &Hold) -> Ste
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         if git::run(repo, "gh", &args).await.is_ok() {
             git::forget_prs(repo);
-            return StepOutcome::nothing(format!(
-                "#{number}\u{2019}s checks are still running: GitHub will merge it the moment they pass"
-            ));
+            return StepOutcome {
+                // Read by the flow's tab: this stopped because GitHub has the
+                // merge now, which is not "nothing to do".
+                artifacts: vec![("auto_merge".into(), "on".into())],
+                ..StepOutcome::nothing(format!(
+                    "#{number}\u{2019}s checks are still running: GitHub will merge it the moment they pass"
+                ))
+            };
         }
         return StepOutcome {
             remedies: vec![auto_merge(number)],

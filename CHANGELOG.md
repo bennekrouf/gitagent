@@ -17,14 +17,10 @@ build or packaging work say so rather than being hidden: the version numbers a
 user sees in the update prompt should all be accounted for. 0.1.5 and 0.1.6
 were never released.
 
-## [0.1.210] - 2026-12-18
+## [Unreleased]
 
 ### Added
 
-- Commit → PR on a branch that was already merged, with nothing new on it,
-  now offers to take you back to the base branch and pull it — the step it
-  told you to do by hand before. A trusted run, or Trust all, does it for
-  you and says so. The merged branch is kept, for Clean up in Branches.
 - Folders in the open folder that are not git repositories yet are now
   listed under the repositories, as "Not git repositories", instead of
   being left out without a word. **Set up git** makes one a repository
@@ -35,6 +31,26 @@ were never released.
   repository's row in the sidebar — instead of "checks running", which was
   untrue while nothing ran and left a merge waiting with no word why. It
   links to the checks, where the run can be cancelled and started again.
+
+### Fixed
+
+- A pull request's checks still going are named on its card —
+  "test (ubuntu-latest) +1 running · 1 queued" — instead of "checks
+  running", which hid that it was a test and which one. Hover it for each
+  check. The name of the workflow that called the check is left off, so a
+  test reads as a test rather than as "ci".
+- Review → Merge on a pull request whose checks are still running now reads
+  "auto-merge on · merges when checks pass" on its tab once GitHub has the
+  merge, instead of "nothing to do · Merge".
+
+## [0.1.210] - 2026-12-18
+
+### Added
+
+- Commit → PR on a branch that was already merged, with nothing new on it,
+  now offers to take you back to the base branch and pull it — the step it
+  told you to do by hand before. A trusted run, or Trust all, does it for
+  you and says so. The merged branch is kept, for Clean up in Branches.
 
 ### Fixed
 

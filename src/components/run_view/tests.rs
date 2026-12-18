@@ -237,6 +237,7 @@ fn brief(number: &str, url: &str, checks: Checks) -> PrBrief {
         head: String::new(),
         failed: vec![],
         waiting: None,
+        running: vec![],
     }
 }
 

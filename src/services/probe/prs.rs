@@ -12,6 +12,7 @@ pub(super) fn github_pr_from_json(value: &serde_json::Value) -> Option<PrBrief> 
         checks: rollup(&value["statusCheckRollup"]),
         failed: failed_checks(&value["statusCheckRollup"]),
         waiting: waiting_checks(&value["statusCheckRollup"]),
+        running: running_checks(&value["statusCheckRollup"]),
         files: value["changedFiles"].as_u64().unwrap_or(0) as usize,
         additions: value["additions"].as_u64().unwrap_or(0) as usize,
         deletions: value["deletions"].as_u64().unwrap_or(0) as usize,
@@ -82,6 +83,7 @@ pub(super) async fn azure_brief(
         head,
         failed: vec![],
         waiting: None,
+        running: vec![],
     })
 }
 
@@ -320,6 +322,25 @@ pub(crate) fn rollup(value: &serde_json::Value) -> Checks {
         (false, true) => Checks::Pending,
         _ => Checks::Passing,
     }
+}
+
+/// The checks a runner is on now, by name, once each.
+pub(crate) fn running_checks(value: &serde_json::Value) -> Vec<String> {
+    let mut names: Vec<String> = vec![];
+    for check in value.as_array().into_iter().flatten() {
+        if !matches!(check["status"].as_str(), Some("IN_PROGRESS" | "PENDING")) {
+            continue;
+        }
+        let name = check["name"]
+            .as_str()
+            .or_else(|| check["context"].as_str())
+            .unwrap_or("check")
+            .to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// The checks GitHub queued that no runner has started, if any. A queued

@@ -96,9 +96,15 @@ pub fn PrCard(props: PrCardProps) -> Element {
         .as_ref()
         .filter(|w| pr.checks == Checks::Pending && w.is_long(now))
         .map(|w| (w.note(now), stuck_tooltip(w)));
+    // Still going, said by name: "test (ubuntu-latest) running · 1 queued"
+    // rather than "checks running", which hid that it is a test, and which.
+    let going = (pr.checks == Checks::Pending)
+        .then(|| pr.pending_note())
+        .flatten();
     let label = stuck
         .as_ref()
         .map(|(note, _)| note.clone())
+        .or(going)
         .unwrap_or(label.to_string());
 
     // Why the checks failed, worked out once per failure (see `checkhint`).
@@ -161,7 +167,11 @@ pub fn PrCard(props: PrCardProps) -> Element {
                         "{label}"
                     }
                 } else {
-                    span { class: "status-{css}", "{label}" }
+                    span {
+                        class: "status-{css}",
+                        title: if pr.checks == Checks::Pending { pr.pending_detail() } else { String::new() },
+                        "{label}"
+                    }
                 }
                 if !pr.url.is_empty() {
                     a {
@@ -322,7 +332,11 @@ pub(crate) fn stuck_tooltip(w: &crate::services::probe::Waiting) -> String {
          nothing is running and the merge waits on them. GitHub's macOS runners \
          are the usual cause: an account can run only a few at once. Open the \
          checks to cancel the run and start it again, or wait.",
-        w.names.join(", ")
+        w.names
+            .iter()
+            .map(|n| crate::services::probe::job_name(n))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
@@ -348,6 +362,7 @@ mod tests {
             head: "feat/version".into(),
             failed: vec![],
             waiting: None,
+            running: vec![],
         }
     }
 

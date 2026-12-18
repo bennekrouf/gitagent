@@ -395,7 +395,13 @@ fn a_project_never_git_inited_is_listed_apart_rather_than_left_out() {
     std::fs::write(root.join("notes.txt"), "").unwrap();
     let names: Vec<String> = plain_folders(&root.to_string_lossy())
         .into_iter()
-        .map(|p| p.rsplit('/').next().unwrap().to_string())
+        .map(|p| {
+            std::path::Path::new(&p)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        })
         .collect();
     assert_eq!(
         names,

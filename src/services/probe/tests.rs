@@ -64,6 +64,7 @@ fn status(changes: usize, pr: Option<Checks>) -> RepoStatus {
             head: String::new(),
             failed: vec![],
             waiting: None,
+            running: vec![],
         }),
         prs: vec![],
         prs_error: None,
@@ -606,6 +607,7 @@ fn the_size_line_gets_the_plural_right() {
         head: String::new(),
         failed: vec![],
         waiting: None,
+        running: vec![],
     };
     assert_eq!(pr.size(), "1 file  +2  −0");
     pr.files = 115;
@@ -885,4 +887,52 @@ fn a_wait_reads_in_the_largest_unit_that_fits() {
     assert_eq!(waited(d(86400)), "1 day");
     assert_eq!(waited(d(3 * 86400)), "3 days");
     assert_eq!(waited(d(-5)), "0s");
+}
+
+#[test]
+fn a_running_check_is_named_for_what_it_is() {
+    // gitagent #262: GitHub showed "ci / test (ubuntu-latest, true)", the
+    // card "checks running". The prefix is the calling workflow's.
+    assert_eq!(
+        job_name("ci / test (ubuntu-latest, true)"),
+        "test (ubuntu-latest, true)"
+    );
+    assert_eq!(job_name("CI / ci / fmt"), "fmt");
+    assert_eq!(job_name("build"), "build");
+
+    let rollup = json!([
+        { "name": "ci / fmt", "status": "COMPLETED", "conclusion": "SUCCESS" },
+        { "name": "ci / test (ubuntu-latest, true)", "status": "IN_PROGRESS" },
+        { "name": "ci / test (windows-latest)", "status": "IN_PROGRESS" },
+        { "name": "ci / test (macos-latest)", "status": "QUEUED",
+          "startedAt": "2026-12-18T19:35:06Z" },
+        { "context": "legacy", "state": "PENDING", "status": "PENDING" },
+    ]);
+    let mut pr = status(0, Some(Checks::Pending)).pr.unwrap();
+    pr.running = prs::running_checks(&rollup);
+    pr.waiting = prs::waiting_checks(&rollup);
+    assert_eq!(
+        pr.running,
+        [
+            "ci / test (ubuntu-latest, true)",
+            "ci / test (windows-latest)",
+            "legacy"
+        ]
+    );
+    assert_eq!(
+        pr.pending_note().as_deref(),
+        Some("test (ubuntu-latest, true) +2 running \u{00b7} 1 queued")
+    );
+    let detail = pr.pending_detail();
+    assert!(
+        detail.contains("test (macos-latest) \u{2014} queued, not started"),
+        "{detail}"
+    );
+    assert!(!detail.contains("ci /"), "{detail}");
+}
+
+#[test]
+fn nothing_known_by_name_keeps_the_plain_words() {
+    let pr = status(0, Some(Checks::Pending)).pr.unwrap();
+    assert_eq!(pr.pending_note(), None);
 }
