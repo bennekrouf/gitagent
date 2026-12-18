@@ -411,3 +411,25 @@ fn a_project_never_git_inited_is_listed_apart_rather_than_left_out() {
     let _ = std::fs::remove_dir_all(&root);
     assert!(plain_folders("/nope/does/not/exist").is_empty());
 }
+
+#[test]
+fn a_repository_s_own_folders_are_not_offered_a_repository_of_their_own() {
+    // Opened on a repository, or on a folder inside one, the list offered
+    // Set up git for `src`, `scripts` and every other folder of it.
+    let root = std::env::temp_dir().join(format!("gitagent-inside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for name in ["app/.git", "app/src", "app/scripts", "app/crates/kit/src"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let at = |p: &str| plain_folders(&root.join(p).to_string_lossy());
+    assert!(at("app").is_empty(), "the repository itself");
+    assert!(at("app/crates").is_empty(), "a folder inside it");
+    assert_eq!(
+        at("").len(),
+        0,
+        "beside it: app is a repository, listed as one"
+    );
+    std::fs::create_dir_all(root.join("draft")).unwrap();
+    assert_eq!(at("").len(), 1, "a project beside it is still offered");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -17,6 +17,16 @@ build or packaging work say so rather than being hidden: the version numbers a
 user sees in the update prompt should all be accounted for. 0.1.5 and 0.1.6
 were never released.
 
+## [Unreleased]
+
+### Fixed
+
+- "Not git repositories" no longer lists the folders of a repository: opened
+  on a repository, or on a folder inside one, its own folders (`src`,
+  `scripts`…) were offered **Set up git**, which would have made a
+  repository inside the repository. Only folders beside repositories are
+  listed now.
+
 ## [0.1.211] - 2026-12-18
 
 ### Added
