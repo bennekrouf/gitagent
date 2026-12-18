@@ -95,8 +95,15 @@ pub fn discover_repos(folder: &str) -> Vec<Repo> {
 /// repository, as paths, sorted by name: a project started and never
 /// `git init`ed, which the list would otherwise leave out without a word.
 /// Hidden folders, and build or dependency folders, are not projects.
+///
+/// None at all when `folder` is a repository itself or sits inside one: its
+/// subfolders are that repository's own (`src`, `scripts`), and offering to
+/// `git init` each of them would nest a repository inside it.
 pub fn plain_folders(folder: &str) -> Vec<String> {
     const NOT_PROJECTS: [&str; 4] = ["node_modules", "target", "dist", "build"];
+    if in_a_repo(std::path::Path::new(folder)) {
+        return vec![];
+    }
     let Ok(entries) = std::fs::read_dir(folder) else {
         return vec![];
     };
@@ -113,6 +120,12 @@ pub fn plain_folders(folder: &str) -> Vec<String> {
         .into_iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect()
+}
+
+/// Whether `path`, or any folder above it, is a git repository.
+fn in_a_repo(path: &std::path::Path) -> bool {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors().any(is_repo_dir)
 }
 
 /// `.git` is a directory in a normal clone and a file in a worktree or
