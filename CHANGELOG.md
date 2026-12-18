@@ -38,6 +38,18 @@ were never released.
   leaving a green Preflight and nothing after it, as if the run had stalled.
   The flow's tab names that step too.
 
+## [0.1.209] - 2026-12-18
+
+### Fixed
+
+- Dragging the bar between two panes, or the edge of a step's panel in the run
+  view, no longer selects text across the window as you go: the drag only
+  resizes, in the main window and in Setup alike. Selecting text with the mouse
+  works as before.
+- Dragging the bar between two panes to resize them no longer selects the text
+  of the panes as you go: the drag only resizes, in the main window and in Setup
+  alike. Selecting text with the mouse works as before.
+
 ## [0.1.208] - 2026-12-17
 
 ### Fixed
