@@ -208,6 +208,15 @@ pub(super) fn flow_run(states: &States, repo: &str, flow: &str, graph: &Graph) -
     let note = match phase {
         Phase::NeedsApproval => format!("needs you \u{00b7} {title}"),
         Phase::Failed => format!("failed \u{00b7} {title}"),
+        // A merge stops green while the checks run: handed to GitHub, or
+        // waiting for them. Neither is "nothing to do".
+        Phase::Nothing if graph.get(&step).is_some_and(|n| n.step == Step::Merge) => {
+            if state.artifact("auto_merge") == "on" {
+                "auto-merge on \u{00b7} merges when checks pass".to_string()
+            } else {
+                format!("checks running \u{00b7} {title}")
+            }
+        }
         Phase::Nothing if !step.is_empty() => format!("nothing to do \u{00b7} {title}"),
         Phase::Running => format!("running \u{00b7} {settled}/{}", graph.nodes.len()),
         other => other.note().to_string(),

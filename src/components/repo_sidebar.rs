@@ -4,6 +4,7 @@
 //! see without clicking is which one is waiting on you.
 
 use dioxus::prelude::*;
+use std::collections::BTreeMap;
 
 use crate::components::forge_icon::ForgeIcon;
 use crate::services::forge::Forge;
@@ -231,6 +232,10 @@ pub struct RepoEntry {
     /// once it gave up on them. Outranks every button: none of them is safe
     /// to press while something is still writing here.
     pub settle: Option<Settle>,
+    /// Checks a pull request here has had queued a long while, with no
+    /// runner: what the row says, its tooltip, and the checks page.
+    #[allow(clippy::type_complexity)]
+    pub stuck: Option<(String, String, String)>,
 }
 
 impl RepoEntry {
@@ -350,6 +355,12 @@ pub struct RepoSidebarProps {
 #[component]
 pub fn RepoSidebar(props: RepoSidebarProps) -> Element {
     let selected = props.selected.clone();
+    // Read each render: one directory listing, and a folder made or
+    // `git init`ed in a terminal shows up (or goes) without a refresh.
+    let plain = crate::services::store::plain_folders(&props.workspace);
+    // Set up git: the folder being set up, and the last failure by folder.
+    let mut setting_up = use_signal(|| Option::<String>::None);
+    let mut setup_error = use_signal(BTreeMap::<String, String>::new);
     let mut folded = use_signal(crate::services::store::sidebar_folded);
     let mut fold = move |to: bool| {
         folded.set(to);
@@ -501,7 +512,7 @@ pub fn RepoSidebar(props: RepoSidebarProps) -> Element {
             }
 
             div { class: "sidebar-list",
-                if props.entries.is_empty() {
+                if props.entries.is_empty() && plain.is_empty() {
                     div { class: "sidebar-empty", "No git repositories in this folder." }
                 } else {
                     for entry in props.entries.iter().cloned() {
@@ -657,9 +668,20 @@ pub fn RepoSidebar(props: RepoSidebarProps) -> Element {
                             // list at all, and the only way to do it used to be
                             // a refresh of every repository in the folder.
                             span { class: "row-status",
-                                // A run in progress outranks anything the probe found:
-                                // it is more recent, and it is already yours.
-                                if entry.phase.is_live() {
+                                // Checks no runner has started outrank both: a run
+                                // "running" on them, and "checks running", say
+                                // something is happening when nothing is.
+                                if let Some((note, tip, url)) = entry.stuck.clone() {
+                                    a {
+                                        class: "sidebar-note status-awaiting row-stuck",
+                                        href: "{url}",
+                                        target: "_blank",
+                                        title: "{tip}",
+                                        onclick: |evt: Event<MouseData>| evt.stop_propagation(),
+                                        span { class: "note-icon", "\u{23f3}" }
+                                        "{note}"
+                                    }
+                                } else if entry.phase.is_live() {
                                     span { class: "sidebar-note status-{entry.phase.css()}",
                                         span { class: "note-icon", "{entry.phase.icon()}" }
                                         "{entry.phase.note()}"
@@ -709,6 +731,49 @@ pub fn RepoSidebar(props: RepoSidebarProps) -> Element {
                                     path { d: "M20 4v5h-5" }
                                 }
                             }
+                            }
+                        }
+                    }
+                }
+                if !plain.is_empty() {
+                    // Projects in this folder that git does not know yet.
+                    // Left out, they read as GitAgent not seeing them at all.
+                    div { class: "sidebar-plain",
+                        div {
+                            class: "sidebar-plain-title",
+                            title: "Folders here with no .git: GitAgent can only work on a git repository",
+                            "Not git repositories"
+                        }
+                        for path in plain.iter().cloned() {
+                            div { key: "{path}", class: "sidebar-plain-row", title: "{path}",
+                                span { class: "sidebar-label",
+                                    {std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()}
+                                }
+                                if let Some(err) = setup_error.read().get(&path).cloned() {
+                                    span { class: "sidebar-note status-failed", title: "{err}", "failed" }
+                                }
+                                button {
+                                    class: "row-run",
+                                    disabled: setting_up.read().is_some(),
+                                    title: "Make it a git repository here (git init -b main). Nothing is committed: its files then show as changes to commit, with each one listed for you to check first",
+                                    onclick: {
+                                        let path = path.clone();
+                                        move |_| {
+                                            let path = path.clone();
+                                            setting_up.set(Some(path.clone()));
+                                            spawn(async move {
+                                                let done = crate::services::git::run(&path, "git", &["init", "-b", "main"]).await;
+                                                match done {
+                                                    Ok(_) => { setup_error.write().remove(&path); }
+                                                    Err(e) => { setup_error.write().insert(path.clone(), e); }
+                                                }
+                                                setting_up.set(None);
+                                                props.on_refresh.call(());
+                                            });
+                                        }
+                                    },
+                                    if setting_up.read().as_deref() == Some(path.as_str()) { "Setting up\u{2026}" } else { "Set up git" }
+                                }
                             }
                         }
                     }
@@ -844,6 +909,7 @@ mod tests {
             start: None,
             failed_step: None,
             settle: None,
+            stuck: None,
         }
     }
 

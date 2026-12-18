@@ -88,6 +88,24 @@ fn checks_label(checks: Checks) -> (&'static str, &'static str) {
 pub fn PrCard(props: PrCardProps) -> Element {
     let pr = props.pr.clone();
     let (label, css) = checks_label(pr.checks);
+    // Checks queued long with no runner: "checks running" would be untrue,
+    // since nothing runs, and is what kept a merge waiting with no word why.
+    let now = chrono::Utc::now();
+    let stuck = pr
+        .waiting
+        .as_ref()
+        .filter(|w| pr.checks == Checks::Pending && w.is_long(now))
+        .map(|w| (w.note(now), stuck_tooltip(w)));
+    // Still going, said by name: "test (ubuntu-latest) running · 1 queued"
+    // rather than "checks running", which hid that it is a test, and which.
+    let going = (pr.checks == Checks::Pending)
+        .then(|| pr.pending_note())
+        .flatten();
+    let label = stuck
+        .as_ref()
+        .map(|(note, _)| note.clone())
+        .or(going)
+        .unwrap_or(label.to_string());
 
     // Why the checks failed, worked out once per failure (see `checkhint`).
     let mut hint = use_signal(|| None::<Hint>);
@@ -139,17 +157,21 @@ pub fn PrCard(props: PrCardProps) -> Element {
                 span { class: "dot dot-{css}" }
                 // Failing is the state you want to go and look at, so it is
                 // the one that goes somewhere: the pull request's Checks tab.
-                if pr.checks == Checks::Failing && !pr.url.is_empty() {
+                if (pr.checks == Checks::Failing || stuck.is_some()) && !pr.url.is_empty() {
                     a {
                         class: "status-{css} pr-checks-link",
                         href: "{checks_page(&pr.url)}",
                         target: "_blank",
-                        title: "Open this pull request's checks",
+                        title: stuck.as_ref().map(|(_, tip)| tip.clone()).unwrap_or("Open this pull request's checks".into()),
                         onclick: |evt: Event<MouseData>| evt.stop_propagation(),
                         "{label}"
                     }
                 } else {
-                    span { class: "status-{css}", "{label}" }
+                    span {
+                        class: "status-{css}",
+                        title: if pr.checks == Checks::Pending { pr.pending_detail() } else { String::new() },
+                        "{label}"
+                    }
                 }
                 if !pr.url.is_empty() {
                     a {
@@ -302,6 +324,22 @@ pub fn PrCard(props: PrCardProps) -> Element {
 const MOST_FAILED_SHOWN: usize = 4;
 
 /// The Checks tab of a GitHub pull request, from its page.
+/// What a long queue means, and what can be done about it, for the tooltip
+/// of "4 checks waiting for a runner for 1h05".
+pub(crate) fn stuck_tooltip(w: &crate::services::probe::Waiting) -> String {
+    format!(
+        "Queued on GitHub and not started: {}. No runner has picked them up, so \
+         nothing is running and the merge waits on them. GitHub's macOS runners \
+         are the usual cause: an account can run only a few at once. Open the \
+         checks to cancel the run and start it again, or wait.",
+        w.names
+            .iter()
+            .map(|n| crate::services::probe::job_name(n))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 fn checks_page(pr_url: &str) -> String {
     format!("{}/checks", pr_url.trim_end_matches('/'))
 }
@@ -323,6 +361,8 @@ mod tests {
             base: base.into(),
             head: "feat/version".into(),
             failed: vec![],
+            waiting: None,
+            running: vec![],
         }
     }
 

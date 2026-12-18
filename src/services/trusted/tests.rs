@@ -58,6 +58,8 @@ fn repo(changes: usize, unmerged: usize, pr: Option<Checks>, release: bool) -> R
         base: String::new(),
         head: String::new(),
         failed: vec![],
+        waiting: None,
+        running: vec![],
     };
     RepoStatus {
         base: "main".into(),

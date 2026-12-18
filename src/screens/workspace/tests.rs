@@ -204,6 +204,39 @@ fn a_run_with_nothing_to_do_points_at_the_step_that_says_why() {
 }
 
 #[test]
+fn a_merge_handed_to_github_says_so_rather_than_nothing_to_do() {
+    // gitagent #262: the tab read "nothing to do · Merge" while GitHub
+    // was set to merge it once the tests passed.
+    let book = FlowBook::defaults();
+    let graph = book.get("review_and_merge").unwrap().to_graph();
+    let mut s = RunState::fresh(&graph);
+    s.started = true;
+    for n in &graph.nodes {
+        s.set_status(&n.id, NodeStatus::Done);
+    }
+    s.set_status("merge", NodeStatus::Skipped);
+    s.runs.get_mut("merge").unwrap().summary = "#262\u{2019}s checks are still running".into();
+    s.artifacts.insert("auto_merge".into(), "on".into());
+    s.propagate_block(&graph);
+    let note = |s: RunState| {
+        flow_run(
+            &states_with("review_and_merge", "262", s),
+            "repo",
+            "review_and_merge",
+            &graph,
+        )
+        .unwrap()
+        .note
+    };
+    assert_eq!(
+        note(s.clone()),
+        "auto-merge on \u{00b7} merges when checks pass"
+    );
+    s.artifacts.remove("auto_merge");
+    assert!(note(s).starts_with("checks running \u{00b7} "));
+}
+
+#[test]
 fn of_two_runs_of_one_flow_the_one_that_needs_you_wins() {
     let graph = commit_and_pr().to_graph();
     let mut done = RunState::fresh(&graph);
@@ -286,6 +319,8 @@ fn brief(number: &str) -> probe::PrBrief {
         base: String::new(),
         head: String::new(),
         failed: vec![],
+        waiting: None,
+        running: vec![],
     }
 }
 
@@ -452,6 +487,8 @@ fn a_row_ready_to_merge_offers_that_pull_request_by_number() {
         base: "main".into(),
         head: "feat/x".into(),
         failed: vec![],
+        waiting: None,
+        running: vec![],
     };
     let ready = |pr: Option<PrBrief>, others: Vec<PrBrief>| RepoStatus {
         base: "main".into(),

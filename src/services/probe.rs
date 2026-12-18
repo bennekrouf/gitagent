@@ -52,6 +52,102 @@ pub struct PrBrief {
     /// on — so "checks failing" can say which one and take you to why.
     /// Empty for any other state, and on Azure, where checks are not read.
     pub failed: Vec<FailedCheck>,
+    /// Checks GitHub has queued and no runner has picked up yet, when there
+    /// are any. What "checks running" meant for an hour on end when no
+    /// macOS runner came: nothing was running at all.
+    pub waiting: Option<Waiting>,
+    /// Checks a runner is working on now, by name, once each — what
+    /// "checks running" is about, said: "test (ubuntu-latest)".
+    pub running: Vec<String>,
+}
+
+/// Checks queued on the forge that have not started.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Waiting {
+    /// Their names, once each.
+    pub names: Vec<String>,
+    /// When the longest-waiting one was queued.
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
+impl Waiting {
+    /// "4 checks waiting for a runner for 1h05": how many, and how long the
+    /// oldest has waited by `now`.
+    pub fn note(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        let n = self.names.len();
+        let what = if n == 1 {
+            "1 check".to_string()
+        } else {
+            format!("{n} checks")
+        };
+        format!(
+            "{what} waiting for a runner for {}",
+            waited(now - self.since)
+        )
+    }
+
+    /// Whether it has waited long enough to be worth saying: a few minutes
+    /// in the queue is GitHub as usual.
+    pub fn is_long(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        now - self.since >= chrono::Duration::minutes(10)
+    }
+}
+
+/// "45s", "12 min", "1h05", "2 days".
+pub fn waited(d: chrono::Duration) -> String {
+    let secs = d.num_seconds().max(0);
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{} min", secs / 60),
+        3600..86400 => format!("{}h{:02}", secs / 3600, secs % 3600 / 60),
+        _ => {
+            let days = secs / 86400;
+            format!("{days} day{}", if days == 1 { "" } else { "s" })
+        }
+    }
+}
+
+/// A check's own name, without the caller's prefix a reusable workflow
+/// puts before it: "ci / test (macos-latest)" is the test, not a "ci" check.
+pub fn job_name(name: &str) -> &str {
+    name.rsplit(" / ").next().unwrap_or(name).trim()
+}
+
+impl PrBrief {
+    /// "test (ubuntu-latest) +1 running · 1 queued" for checks still going,
+    /// in place of "checks running". `None` when nothing is known by name.
+    pub fn pending_note(&self) -> Option<String> {
+        let mut parts = vec![];
+        if let Some(first) = self.running.first() {
+            let more = self.running.len() - 1;
+            parts.push(if more == 0 {
+                format!("{} running", job_name(first))
+            } else {
+                format!("{} +{more} running", job_name(first))
+            });
+        }
+        if let Some(w) = &self.waiting {
+            parts.push(format!("{} queued", w.names.len()));
+        }
+        (!parts.is_empty()).then(|| parts.join(" \u{00b7} "))
+    }
+
+    /// Every check still going, by its own name, for a tooltip.
+    pub fn pending_detail(&self) -> String {
+        let mut lines: Vec<String> = self
+            .running
+            .iter()
+            .map(|n| format!("{} \u{2014} running", job_name(n)))
+            .collect();
+        if let Some(w) = &self.waiting {
+            lines.extend(
+                w.names
+                    .iter()
+                    .map(|n| format!("{} \u{2014} queued, not started", job_name(n))),
+            );
+        }
+        lines.join("\n")
+    }
 }
 
 /// One open issue on the forge, shown for information: nothing in the app
@@ -566,6 +662,8 @@ mod default_pr_tests {
             base: String::new(),
             head: String::new(),
             failed: vec![],
+            waiting: None,
+            running: vec![],
         }
     }
 
