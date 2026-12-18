@@ -172,6 +172,38 @@ fn a_flow_waiting_for_you_names_the_step_and_its_pull_request() {
 }
 
 #[test]
+fn a_run_with_nothing_to_do_points_at_the_step_that_says_why() {
+    // The reported stall: Push & open PR on a branch already merged, and
+    // the run showing a green Preflight and nothing more. Scan said why;
+    // the run has to point there.
+    let graph = commit_and_pr().to_graph();
+    let mut s = RunState::fresh(&graph);
+    s.started = true;
+    s.set_status("preflight", NodeStatus::Done);
+    s.set_status("scan", NodeStatus::Skipped);
+    s.runs.get_mut("scan").unwrap().summary = "already merged in #260".into();
+    s.propagate_block(&graph);
+    assert_eq!(
+        s.newest_nothing_to_do().map(|(id, _)| id).as_deref(),
+        Some("scan")
+    );
+    let run = flow_run(
+        &states_with("commit_and_pr", "", s),
+        "repo",
+        "commit_and_pr",
+        &graph,
+    )
+    .unwrap();
+    assert_eq!(run.phase, Phase::Nothing);
+    assert_eq!(run.step, "scan");
+    assert!(
+        run.note.starts_with("nothing to do \u{00b7} "),
+        "{}",
+        run.note
+    );
+}
+
+#[test]
 fn of_two_runs_of_one_flow_the_one_that_needs_you_wins() {
     let graph = commit_and_pr().to_graph();
     let mut done = RunState::fresh(&graph);

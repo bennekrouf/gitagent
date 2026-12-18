@@ -246,6 +246,10 @@ pub struct Remedy {
     /// trusted run would pick, then this run's flow again once that one
     /// finishes cleanly. `program` and `args` are then unused.
     pub starts: Option<crate::services::probe::Need>,
+    /// A trusted run, or Trust all, presses this one itself once the step
+    /// has settled: a way on that loses nothing and is the only sensible
+    /// next move, such as going back to the base once the branch was merged.
+    pub trusted_presses: bool,
 }
 
 impl Remedy {
@@ -264,6 +268,7 @@ impl Remedy {
             failed: false,
             once_resolved: false,
             starts: None,
+            trusted_presses: false,
         }
     }
 
@@ -446,6 +451,26 @@ impl RunState {
             .find(|(_, (id, status))| {
                 matches!(status, NodeStatus::AwaitingApproval | NodeStatus::Failed)
                     && self.status(id) == *status
+            })
+            .map(|(at, (id, _))| (id.clone(), at))
+    }
+
+    /// The step that found nothing to do and so ended the run, with where in
+    /// `history` that happened — the one whose summary says why nothing more
+    /// ran ("already merged in #260"). `None` when no step did, or when one
+    /// that did is no longer the reason (retried since).
+    pub fn newest_nothing_to_do(&self) -> Option<(String, usize)> {
+        self.history
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (id, status))| {
+                *status == NodeStatus::Skipped
+                    && self.status(id) == NodeStatus::Skipped
+                    && self
+                        .runs
+                        .get(id)
+                        .is_some_and(|run| !run.summary.trim().is_empty())
             })
             .map(|(at, (id, _))| (id.clone(), at))
     }

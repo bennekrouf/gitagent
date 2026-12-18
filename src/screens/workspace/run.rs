@@ -391,6 +391,28 @@ pub(super) async fn drive(
             &node.id,
             result,
         );
+        // A way on that loses nothing, pressed for you when the run is
+        // trusted: back to the base after the branch was merged.
+        if trusted.read().contains(&key) || store::trust_all() {
+            let found = states
+                .read()
+                .get(&key)
+                .and_then(|s| runner::trusted_press(s, &node.id));
+            if let Some((index, remedy)) = found {
+                set_remedy(states, &key, &node.id, index, |r| r.running = true);
+                let result = runner::press(&key.0, &remedy).await;
+                if gone() {
+                    return false;
+                }
+                runner::pressed(
+                    states.write().entry(key.clone()).or_default(),
+                    &node.id,
+                    index,
+                    result,
+                    trusted::approver(store::trust_all()),
+                );
+            }
+        }
     }
 
     let finished = snapshot(&states, &key);

@@ -17,6 +17,27 @@ build or packaging work say so rather than being hidden: the version numbers a
 user sees in the update prompt should all be accounted for. 0.1.5 and 0.1.6
 were never released.
 
+## [Unreleased]
+
+### Added
+
+- Commit → PR on a branch that was already merged, with nothing new on it,
+  now offers to take you back to the base branch and pull it — the step it
+  told you to do by hand before. A trusted run, or Trust all, does it for
+  you and says so. The merged branch is kept, for Clean up in Branches.
+
+### Fixed
+
+- A branch whose pull request was squash-merged no longer reads "needs a PR"
+  in the sidebar with a Push & open PR button that went nowhere: GitAgent
+  now sees that the base already holds everything on it, even once the base
+  has moved on since. Work added to the branch after the merge is still
+  offered a pull request.
+- A run that stops because there is nothing to do now opens the step that
+  says why — "already merged in #260, switch to main and pull" — instead of
+  leaving a green Preflight and nothing after it, as if the run had stalled.
+  The flow's tab names that step too.
+
 ## [0.1.209] - 2026-12-18
 
 ### Fixed
