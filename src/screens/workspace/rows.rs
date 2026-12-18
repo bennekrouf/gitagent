@@ -52,9 +52,42 @@ pub(super) fn repo_entries(
                 }),
                 failed_step: failed_step(states, book, &repo.path, wants),
                 settle: settling.get(&repo.path).copied(),
+                stuck: status.and_then(stuck_checks),
             }
         })
         .collect()
+}
+
+/// "PR #39: 4 queued · 1h05" for the row, when a pull request here has
+/// checks queued a long while that no runner has started — the one the
+/// repository would act on first, else any. With its tooltip and the page
+/// its checks are on.
+pub(super) fn stuck_checks(status: &RepoStatus) -> Option<(String, String, String)> {
+    let now = chrono::Utc::now();
+    let long = |pr: &&crate::services::probe::PrBrief| {
+        pr.checks == crate::services::probe::Checks::Pending
+            && pr.waiting.as_ref().is_some_and(|w| w.is_long(now))
+    };
+    let pr = status
+        .pr_to_act_on()
+        .filter(long)
+        .or_else(|| status.prs.iter().find(long))?;
+    let w = pr.waiting.as_ref()?;
+    Some((
+        format!(
+            "#{} \u{00b7} {} queued \u{00b7} {}",
+            pr.number,
+            w.names.len(),
+            crate::services::probe::waited(now - w.since)
+        ),
+        format!(
+            "#{}: {}. {}",
+            pr.number,
+            w.note(now),
+            crate::components::pr_card::stuck_tooltip(w)
+        ),
+        format!("{}/checks", pr.url.trim_end_matches('/')),
+    ))
 }
 
 /// A run Claude or a terminal is driving here shows on the row the same as

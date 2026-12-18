@@ -375,3 +375,33 @@ fn a_refresh_reaches_the_windows_it_covers() {
     );
     assert_eq!(repo.scope_for("/w/codex"), None, "a prefix is not a parent");
 }
+
+#[test]
+fn a_project_never_git_inited_is_listed_apart_rather_than_left_out() {
+    // markmotion: a folder beside the repositories, with no .git, and no
+    // word anywhere that GitAgent had seen it.
+    let root = std::env::temp_dir().join(format!("gitagent-plain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for name in [
+        "repo/.git",
+        "Markmotion",
+        ".hidden",
+        "target",
+        "node_modules",
+        "alpha",
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("notes.txt"), "").unwrap();
+    let names: Vec<String> = plain_folders(&root.to_string_lossy())
+        .into_iter()
+        .map(|p| p.rsplit('/').next().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["alpha", "Markmotion"],
+        "sorted, no repo, no hidden or build folder, no file"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(plain_folders("/nope/does/not/exist").is_empty());
+}

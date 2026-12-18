@@ -30,6 +30,7 @@ pub(super) async fn repo_insight(repo: &str) -> Result<Value, String> {
                 "number": p.number,
                 "title": p.title,
                 "checks": format!("{:?}", p.checks).to_lowercase(),
+                "checks_waiting": waiting_json(p),
                 "files": p.files,
                 "additions": p.additions,
                 "deletions": p.deletions,
@@ -94,9 +95,24 @@ pub(super) async fn list_repos(folder: &str) -> Result<Value, String> {
                 "title": pr.title,
                 "url": pr.url,
                 "checks": format!("{:?}", pr.checks).to_lowercase(),
+                "checks_waiting": waiting_json(pr),
                 "size": pr.size(),
             })).collect::<Vec<_>>(),
             "suggested_flow": suggested.map(|(flow, pr)| json!({ "flow": flow, "pr": pr })),
+        }));
+    }
+    // Folders here that are not repositories yet: left out, they read as
+    // GitAgent not seeing the project at all.
+    for path in store::plain_folders(folder) {
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        out.push(json!({
+            "repo": path,
+            "name": name,
+            "git": false,
+            "needs": "not a git repository: run `git init -b main` in it, or Set up git in the GitAgent window",
         }));
     }
     Ok(json!(out))
@@ -589,4 +605,17 @@ pub(super) fn head(text: &str, cap: usize) -> String {
         &text[..cut],
         text.len() - cut
     )
+}
+
+/// Checks GitHub queued that no runner has started: which, since when, and
+/// in words. Null when none are. "pending" alone read as work going on.
+fn waiting_json(pr: &crate::services::probe::PrBrief) -> Value {
+    match &pr.waiting {
+        Some(w) => json!({
+            "checks": w.names,
+            "queued_since": w.since.to_rfc3339(),
+            "note": w.note(chrono::Utc::now()),
+        }),
+        None => Value::Null,
+    }
 }

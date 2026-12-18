@@ -11,6 +11,7 @@ pub(super) fn github_pr_from_json(value: &serde_json::Value) -> Option<PrBrief> 
         url: value["url"].as_str().unwrap_or_default().to_string(),
         checks: rollup(&value["statusCheckRollup"]),
         failed: failed_checks(&value["statusCheckRollup"]),
+        waiting: waiting_checks(&value["statusCheckRollup"]),
         files: value["changedFiles"].as_u64().unwrap_or(0) as usize,
         additions: value["additions"].as_u64().unwrap_or(0) as usize,
         deletions: value["deletions"].as_u64().unwrap_or(0) as usize,
@@ -80,6 +81,7 @@ pub(super) async fn azure_brief(
         base,
         head,
         failed: vec![],
+        waiting: None,
     })
 }
 
@@ -318,6 +320,35 @@ pub(crate) fn rollup(value: &serde_json::Value) -> Checks {
         (false, true) => Checks::Pending,
         _ => Checks::Passing,
     }
+}
+
+/// The checks GitHub queued that no runner has started, if any. A queued
+/// check run's `startedAt` is when it was queued; `completedAt` is still
+/// GitHub's zero date.
+pub(crate) fn waiting_checks(value: &serde_json::Value) -> Option<Waiting> {
+    let mut names: Vec<String> = vec![];
+    let mut since: Option<chrono::DateTime<chrono::Utc>> = None;
+    for check in value.as_array()? {
+        if check["status"].as_str() != Some("QUEUED") {
+            continue;
+        }
+        let name = check["name"].as_str().unwrap_or("check").to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        let queued = check["startedAt"]
+            .as_str()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .filter(|t| t.timestamp() > 0);
+        if let Some(queued) = queued {
+            since = Some(since.map_or(queued, |s| s.min(queued)));
+        }
+    }
+    Some(Waiting {
+        since: since?,
+        names,
+    })
 }
 
 /// The checks `rollup` counted as failing, by name, with their log pages.

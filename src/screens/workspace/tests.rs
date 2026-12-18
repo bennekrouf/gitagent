@@ -286,6 +286,7 @@ fn brief(number: &str) -> probe::PrBrief {
         base: String::new(),
         head: String::new(),
         failed: vec![],
+        waiting: None,
     }
 }
 
@@ -452,6 +453,7 @@ fn a_row_ready_to_merge_offers_that_pull_request_by_number() {
         base: "main".into(),
         head: "feat/x".into(),
         failed: vec![],
+        waiting: None,
     };
     let ready = |pr: Option<PrBrief>, others: Vec<PrBrief>| RepoStatus {
         base: "main".into(),

@@ -25,6 +25,16 @@ were never released.
   now offers to take you back to the base branch and pull it — the step it
   told you to do by hand before. A trusted run, or Trust all, does it for
   you and says so. The merged branch is kept, for Clean up in Branches.
+- Folders in the open folder that are not git repositories yet are now
+  listed under the repositories, as "Not git repositories", instead of
+  being left out without a word. **Set up git** makes one a repository
+  where it is; nothing is committed, and its files then show as changes to
+  commit, each one listed for you to check first.
+- A pull request whose checks GitHub queued and no runner has started says
+  so — "4 checks waiting for a runner for 1h05" on its card, and on the
+  repository's row in the sidebar — instead of "checks running", which was
+  untrue while nothing ran and left a merge waiting with no word why. It
+  links to the checks, where the run can be cancelled and started again.
 
 ### Fixed
 

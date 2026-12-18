@@ -52,6 +52,56 @@ pub struct PrBrief {
     /// on — so "checks failing" can say which one and take you to why.
     /// Empty for any other state, and on Azure, where checks are not read.
     pub failed: Vec<FailedCheck>,
+    /// Checks GitHub has queued and no runner has picked up yet, when there
+    /// are any. What "checks running" meant for an hour on end when no
+    /// macOS runner came: nothing was running at all.
+    pub waiting: Option<Waiting>,
+}
+
+/// Checks queued on the forge that have not started.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Waiting {
+    /// Their names, once each.
+    pub names: Vec<String>,
+    /// When the longest-waiting one was queued.
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
+impl Waiting {
+    /// "4 checks waiting for a runner for 1h05": how many, and how long the
+    /// oldest has waited by `now`.
+    pub fn note(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        let n = self.names.len();
+        let what = if n == 1 {
+            "1 check".to_string()
+        } else {
+            format!("{n} checks")
+        };
+        format!(
+            "{what} waiting for a runner for {}",
+            waited(now - self.since)
+        )
+    }
+
+    /// Whether it has waited long enough to be worth saying: a few minutes
+    /// in the queue is GitHub as usual.
+    pub fn is_long(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        now - self.since >= chrono::Duration::minutes(10)
+    }
+}
+
+/// "45s", "12 min", "1h05", "2 days".
+pub fn waited(d: chrono::Duration) -> String {
+    let secs = d.num_seconds().max(0);
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{} min", secs / 60),
+        3600..86400 => format!("{}h{:02}", secs / 3600, secs % 3600 / 60),
+        _ => {
+            let days = secs / 86400;
+            format!("{days} day{}", if days == 1 { "" } else { "s" })
+        }
+    }
 }
 
 /// One open issue on the forge, shown for information: nothing in the app
@@ -566,6 +616,7 @@ mod default_pr_tests {
             base: String::new(),
             head: String::new(),
             failed: vec![],
+            waiting: None,
         }
     }
 

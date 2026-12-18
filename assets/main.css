@@ -308,6 +308,11 @@ a.btn { text-decoration: none; }
 }
 .sidebar-list { flex: 1; overflow-y: auto; padding: 6px; min-height: 0; }
 .sidebar-empty { padding: 20px 12px; font-size: 11px; color: var(--text3); line-height: 1.7; }
+/* Folders in the workspace that are not git repositories yet. */
+.sidebar-plain { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+.sidebar-plain-title { padding: 0 8px 4px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text3); }
+.sidebar-plain-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; color: var(--text3); }
+.sidebar-plain-row .sidebar-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-row {
     display: flex; align-items: center; gap: 8px;
     padding: 8px 9px; border-radius: 6px;
@@ -1349,6 +1354,9 @@ a.btn { text-decoration: none; }
 .pr-close:hover:not(:disabled) { color: var(--red); text-decoration: underline; }
 .pr-checks-link { text-decoration: none; cursor: pointer; }
 .pr-checks-link:hover { text-decoration: underline; }
+/* Checks queued with no runner: a link to them, read as a note. */
+.row-stuck { text-decoration: none; cursor: pointer; }
+.row-stuck:hover { text-decoration: underline; }
 /* The checks that failed, each a link to its log. */
 .pr-failed { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
 .pr-failed-check, .pr-failed-more {
