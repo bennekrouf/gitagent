@@ -108,10 +108,7 @@ impl AccountExt for Account {
         } else {
             "AI credits only, not Pro"
         };
-        format!(
-            "{kind} \u{2014} {} AI credits left this month",
-            self.credits.left
-        )
+        format!("{kind} \u{2014} {}", self.credits_left())
     }
 
     fn renewal_pending(&self) -> bool {

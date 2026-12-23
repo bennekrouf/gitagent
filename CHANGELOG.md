@@ -17,6 +17,14 @@ build or packaging work say so rather than being hidden: the version numbers a
 user sees in the update prompt should all be accounted for. 0.1.5 and 0.1.6
 were never released.
 
+## [Unreleased]
+
+### Fixed
+
+- The GitAgent Pro window no longer says "Renews on" for a licence that was
+  given to you rather than bought: it says "Ends on", and shows its AI credits
+  without "this month", since they don't come back each month.
+
 ## [0.1.212] - 2026-12-18
 
 ### Fixed

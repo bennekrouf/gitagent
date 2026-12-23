@@ -115,6 +115,20 @@ fn a_free_licence_shows_its_credits_and_is_not_pro() {
 }
 
 #[test]
+fn a_licence_granted_by_hand_promises_no_new_month() {
+    let mut granted = account(true, &["*"]);
+    granted.period_end = "2027-11-22T00:00:00Z".into();
+    granted.refills = Some(false);
+    assert_eq!(granted.credits_left(), "0 AI credits left");
+    assert_eq!(granted.renewal(), "Ends on 2027-11-22");
+
+    let mut paid = granted.clone();
+    paid.refills = Some(true);
+    assert_eq!(paid.credits_left(), "0 AI credits left this month");
+    assert_eq!(paid.renewal(), "Renews on 2027-11-22");
+}
+
+#[test]
 fn the_apps_a_plan_includes_are_named() {
     assert_eq!(account(true, &["*"]).apps(), "every mayorana.ch app");
     assert_eq!(account(true, &[]).apps(), "none");
