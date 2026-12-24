@@ -820,17 +820,283 @@ fn a_release_is_refused_while_the_newest_pull_request_is_red() {
     );
 }
 
+fn red(urls: &[&str], error: Option<&str>) -> checks::RedChecks {
+    checks::RedChecks {
+        pr: "#92".into(),
+        reason: "#92 failed its checks (test).".into(),
+        failed: urls
+            .iter()
+            .map(|url| crate::services::probe::FailedCheck {
+                name: "test".into(),
+                url: url.to_string(),
+            })
+            .collect(),
+        error: error.map(str::to_string),
+    }
+}
+
 #[test]
-fn green_pending_or_no_checks_let_a_release_through() {
+fn a_release_refused_over_a_ci_hiccup_offers_to_run_the_checks_again() {
+    let failure = checks::release_refused(
+        "./scripts/release.sh",
+        &red(
+            &[
+                "https://github.com/o/r/actions/runs/7/job/1",
+                "https://github.com/o/r/actions/runs/7/job/2",
+            ],
+            None,
+        ),
+    );
+    assert!(failure.message.starts_with("Not released: #92"));
+    assert_eq!(failure.remedies.len(), 1);
+    let rerun = &failure.remedies[0];
+    assert!(rerun.retry_after, "the release goes on once they pass");
+    assert_eq!(
+        rerun.display,
+        "gh run rerun 7 --failed && gh run watch 7 --exit-status"
+    );
+    assert_eq!(rerun.args.last().map(String::as_str), Some("7"));
+}
+
+#[test]
+fn a_release_refused_over_something_a_rerun_cannot_fix_opens_the_checks() {
+    let actions = "https://github.com/o/r/actions/runs/7/job/1";
+    for red in [
+        red(&[actions], Some("src/x.rs:1:2 \u{2014} error: nope")),
+        red(&[actions, "https://ci.example.com/6"], None),
+        red(&[""], None),
+    ] {
+        let failure = checks::release_refused("./scripts/release.sh", &red);
+        assert_eq!(failure.remedies.len(), 1);
+        assert_eq!(failure.remedies[0].display, "gh pr checks 92 --web");
+        assert!(!failure.remedies[0].retry_after);
+        if let Some(error) = &red.error {
+            assert!(failure.message.contains(error.as_str()));
+        }
+    }
+}
+
+/// The real script against a stand-in `gh`, which gives one state per look.
+#[cfg(unix)]
+#[test]
+fn the_rerun_button_waits_for_the_checks_before_releasing() {
+    use std::os::unix::fs::PermissionsExt;
+    let failure = checks::release_refused(
+        "./scripts/release.sh",
+        &red(&["https://github.com/o/r/actions/runs/7/job/1"], None),
+    );
+    let run = |mode: &str, name: &str, rerun: &str, states: &str| {
+        let dir =
+            std::env::temp_dir().join(format!("gitagent-rerun-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("states"), states).unwrap();
+        let gh = dir.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+cd "$(dirname "$0")"
+case "$*" in
+  "run rerun"*) {rerun} ;;
+  *"-q .status") echo in_progress ;;
+  *"-q .url") echo https://run ;;
+  *) head -n 1 states; sed 1d states > rest; mv rest states ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut args = failure.remedies[0].args.clone();
+        args[3] = mode.into();
+        // No pauses in a test.
+        args[4] = "0".into();
+        args[5] = "0".into();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        let out = std::process::Command::new("sh")
+            .args(&args)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let left = std::fs::read_to_string(dir.join("states")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            left,
+        )
+    };
+
+    let green = "queued \n\nin_progress \ncompleted success\n";
+    let (ok, out, left) = run("rerun", "green", "exit 0", green);
+    assert!(ok, "{out}");
+    assert_eq!(left, "", "looked until they finished");
+
+    let (ok, out, _) = run("rerun", "already", "exit 1", green);
+    assert!(ok, "a run already restarted is waited for: {out}");
+
+    let (ok, out, _) = run(
+        "rerun",
+        "red",
+        "exit 0",
+        "in_progress \ncompleted cancelled\n",
+    );
+    assert!(!ok);
+    assert!(
+        out.contains("cancelled") && out.contains("https://run"),
+        "{out}"
+    );
+
+    let (ok, out, _) = run("rerun", "silent", "exit 0", "");
+    assert!(!ok);
+    assert!(out.contains("not answered"), "{out}");
+
+    // Only waiting: nothing is re-run, and a red end is the step's to explain.
+    for end in ["success", "failure"] {
+        let states = format!("queued \nin_progress \ncompleted {end}\n");
+        let (ok, out, left) = run("wait", end, "exit 1", &states);
+        assert!(ok, "{out}");
+        assert_eq!(left, "", "looked until they finished");
+    }
+}
+
+#[tokio::test]
+async fn trust_all_waits_for_the_checks_until_none_is_running() {
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+    let running = || Some(serde_json::json!([{"name": "test", "status": "IN_PROGRESS"}]));
+    let ended = |how: &str| {
+        Some(serde_json::json!([{"name": "test", "status": "COMPLETED", "conclusion": how}]))
+    };
+    // What each look sees, then how many looks Trust all stays on for.
+    let wait = |looks: Vec<Option<serde_json::Value>>, trusted_for: usize, limit: u64| async move {
+        let looks = RefCell::new(looks.into_iter());
+        let asked = Cell::new(0);
+        let mut lines = vec![];
+        let finished = checks::wait_for_checks(
+            || {
+                let seen = looks.borrow_mut().next().flatten();
+                async move {
+                    seen.map(|rollup| match rollup.as_str() {
+                        Some("moved") => checks::Seen::Moved,
+                        _ => checks::Seen::Checks(rollup),
+                    })
+                }
+            },
+            || {
+                asked.set(asked.get() + 1);
+                asked.get() <= trusted_for
+            },
+            crate::services::poll::Backoff::new(Duration::ZERO, Duration::ZERO),
+            Duration::from_secs(limit),
+            &mut |l| lines.push(l.to_string()),
+        )
+        .await;
+        (finished, lines.join("\n"), looks.into_inner().count())
+    };
+
+    // A dropped connection does not end the wait, and a repeat is said once.
+    let looks = vec![running(), None, running(), ended("SUCCESS")];
+    let (finished, said, left) = wait(looks, 99, 60).await;
+    assert!(finished);
+    assert_eq!(left, 0);
+    assert_eq!(said.matches("Not finished: test").count(), 1, "{said}");
+
+    // Red is an end too: the step then reads it and refuses.
+    assert!(wait(vec![running(), ended("FAILURE")], 99, 60).await.0);
+
+    // A push ends the wait at once: what was waited for no longer matters.
+    let looks = vec![running(), Some("moved".into()), ended("SUCCESS")];
+    let (finished, said, left) = wait(looks, 99, 60).await;
+    assert!(finished && said.contains("New commits"), "{said}");
+    assert_eq!(left, 1);
+
+    // Red with one still running is not over: its run can't be restarted yet.
+    let mixed = Some(serde_json::json!([
+        {"name": "fmt", "status": "COMPLETED", "conclusion": "FAILURE"},
+        {"name": "test", "status": "IN_PROGRESS"},
+    ]));
+    let (finished, _, left) = wait(vec![mixed, ended("FAILURE")], 99, 60).await;
+    assert!(finished);
+    assert_eq!(left, 0);
+
+    let (finished, said, _) = wait(vec![running(), ended("SUCCESS")], 1, 60).await;
+    assert!(!finished && said.contains("no longer trusted"), "{said}");
+
+    let (finished, said, _) = wait(vec![], 99, 60).await;
+    assert!(!finished && said.contains("not answered"), "{said}");
+
+    let (finished, said, _) = wait(vec![running(), ended("SUCCESS")], 99, 0).await;
+    assert!(!finished && said.contains("too long"), "{said}");
+}
+
+#[tokio::test]
+async fn trust_all_restarts_only_runs_that_are_over() {
+    let runs = ["7".to_string(), "8".to_string()];
+    // `refused` cannot be restarted; `status` is what each run then says.
+    let rerun = |refused: &'static [&'static str], status: &'static str| {
+        checks::rerun_failed(&runs, move |args: Vec<String>| async move {
+            match args[1].as_str() {
+                "rerun" if refused.contains(&args[2].as_str()) => Err("refused".to_string()),
+                "rerun" => Ok(String::new()),
+                _ => Ok(format!("{status}\n")),
+            }
+        })
+    };
+    assert_eq!(rerun(&[], "completed").await, Ok(true));
+    assert_eq!(rerun(&["7"], "in_progress").await, Ok(true));
+    assert_eq!(rerun(&["7", "8"], "queued").await, Ok(false));
+    // Over, and still refused: too old to run again, or no right to.
+    assert_eq!(rerun(&["8"], "completed").await, Err("refused".into()));
+}
+
+#[test]
+fn only_checks_that_could_pass_are_run_again() {
+    let actions = "https://github.com/o/r/actions/runs/7/job/1";
+    let again = |urls: &[&str], error| checks::rerunnable(&red(urls, None).failed, error);
+    assert_eq!(again(&[actions, actions], None), ["7"]);
+    assert!(again(&[actions], Some("error: nope")).is_empty());
+    assert!(again(&[actions, "https://ci.example.com/6"], None).is_empty());
+}
+
+#[test]
+fn a_release_is_held_while_checks_are_still_running() {
+    let rollup = serde_json::json!([
+        {"name": "fmt", "status": "COMPLETED", "conclusion": "SUCCESS",
+         "detailsUrl": "https://github.com/o/r/actions/runs/7/job/1"},
+        {"name": "test", "status": "IN_PROGRESS",
+         "detailsUrl": "https://github.com/o/r/actions/runs/7/job/2"},
+        {"name": "macos", "status": "QUEUED",
+         "detailsUrl": "https://github.com/o/r/actions/runs/7/job/3"},
+    ]);
+    let unfinished = crate::services::probe::unfinished_checks(&rollup);
+    let held = checks::release_waits("./scripts/release.sh", "#64", Some("v0.1.53"), &unfinished);
+    assert!(
+        held.message.contains("#64")
+            && held.message.contains("since v0.1.53")
+            && held.message.contains("(test, macos)"),
+        "{}",
+        held.message
+    );
+    assert_eq!(held.remedies.len(), 1);
+    assert!(held.remedies[0].retry_after);
+    assert_eq!(held.remedies[0].display, "gh run watch 7");
+    assert_eq!(held.remedies[0].args[3], "wait");
+
+    let elsewhere = [crate::services::probe::FailedCheck {
+        name: "ci".into(),
+        url: "https://ci.example.com/6".into(),
+    }];
+    let held = checks::release_waits("./scripts/release.sh", "#64", None, &elsewhere);
+    assert_eq!(held.remedies[0].display, "gh pr checks 64 --web");
+    assert!(!held.remedies[0].retry_after);
+}
+
+#[test]
+fn green_or_no_checks_let_a_release_through() {
     let green =
         serde_json::json!([{"name": "fmt", "status": "COMPLETED", "conclusion": "SUCCESS"}]);
-    let pending = serde_json::json!([{"name": "test", "status": "IN_PROGRESS"}]);
-    for rollup in [
-        green,
-        pending,
-        serde_json::json!([]),
-        serde_json::Value::Null,
-    ] {
+    for rollup in [green, serde_json::json!([]), serde_json::Value::Null] {
         assert_eq!(checks::red_reason("#64", None, &rollup), None, "{rollup}");
     }
 }
@@ -1025,4 +1291,26 @@ fn an_open_pull_request_into_another_branch_is_not_adopted() {
         refused.remedies[0].args,
         vec!["pr", "edit", "292", "--base", "develop"]
     );
+}
+
+#[tokio::test]
+async fn only_trust_all_runs_failed_checks_again() {
+    // Handed back before anything is asked of GitHub: the folder is not one.
+    for trust in [Trust::Run, Trust::Person] {
+        let mut reruns = 0;
+        let mut said = vec![];
+        let handed_back = checks::settle_checks(
+            "/nowhere",
+            "#92",
+            Some(vec!["7".into()]),
+            &mut reruns,
+            false,
+            None,
+            &|| trust,
+            &mut |l| said.push(l.to_string()),
+        )
+        .await;
+        assert_eq!(handed_back, Err(String::new()), "{trust:?}");
+        assert!(reruns == 0 && said.is_empty());
+    }
 }

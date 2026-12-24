@@ -19,8 +19,41 @@ were never released.
 
 ## [Unreleased]
 
+### Changed
+
+- A release stopped because the last merged pull request failed its checks
+  now offers a way on instead of only telling you to fix it. When the logs
+  show no error in the code (no runner was free, a timeout, a flaky test),
+  **Run the failed checks again, then release** runs only those, waits for
+  them, and carries on with the release once they pass. When the code is at
+  fault, the message shows the error, and a button opens the failed checks
+  on GitHub. With **Trust all** on, the failed checks are run again without
+  asking, twice at most, before the release stops for you.
+- A release no longer goes out while the checks of the last merged pull request
+  are still running, which could publish a version that turned out not to
+  build. It stops, and **Wait for the checks, then release** carries on once
+  they pass. A trusted run, or **Trust all**, waits by itself, for up to two
+  hours, then releases if they passed.
+- **Trust all** no longer stops at once at a pull request whose checks
+  failed. When the logs show no error in the code, Review → Merge runs the
+  failed checks again, twice at most, waits for them, and merges once they
+  pass. If they keep failing, the merge still stops for you and says what
+  was tried.
+- **Trusted run** and **Trust all** now wait for a pull request's checks to
+  finish before the merge, for up to two hours. A trusted run used to stop
+  there and ask you, and Trust all used to merge while they were still
+  running, so a change that turned out not to build could reach the main
+  branch. The change is analysed while the checks run, so the wait is only
+  for what is left of them, and analysed again if commits are pushed
+  meanwhile.
+- **Trusted run** and **Trust all** no longer merge a commit pushed at the
+  last moment that nothing had checked: GitHub refuses the merge, and the run
+  reads the new commit first.
+
 ### Fixed
 
+- A check from outside GitHub Actions, such as a deploy preview, no longer
+  shows as failed while it is still running.
 - The GitAgent Pro window no longer says "Renews on" for a licence that was
   given to you rather than bought: it says "Ends on", and shows its AI credits
   without "this month", since they don't come back each month.

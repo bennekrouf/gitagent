@@ -469,7 +469,8 @@ pub(super) fn repo_actions(
                 ),
                 (Some((id, _)), _) => format!(
                     "Work through what this repository needs, starting with \u{201c}{}\u{201d}, \
-                     approving each step for you as you watch. Moves on to the next flow \
+                     approving each step for you as you watch, and waiting for \
+                     checks before a merge. Moves on to the next flow \
                      when one finishes, and stops for you at a merge the analysis or CI \
                      is unhappy about.",
                     flows.get(id).map(|f| f.label.clone()).unwrap_or_else(|| id.clone()),

@@ -204,6 +204,19 @@ pub const THEN_OUTCOME: &str = "then_outcome";
 /// `THEN_OUTCOME` once the flow it promised has really started.
 pub const THEN_STARTED: &str = "started";
 
+/// The artifact a step hands back to be run again once every other step that
+/// can go has gone: what it waits on goes on by itself meanwhile, as a pull
+/// request's checks do while its diff is analysed. In the run's state it holds
+/// the step's id; a step that finds it set is on its second go.
+pub const LATER: &str = "later";
+/// With `LATER`: the pull request has commits the review never read, so the
+/// steps that read its diff go round again first.
+pub const REVIEW_AGAIN: &str = "review_again";
+/// The artifact a merge hands back when the pull request moved past the commit
+/// that was checked: its checks and its diff are read again, then the merge
+/// has another go.
+pub const LOOK_AGAIN: &str = "look_again";
+
 /// A known fix for a specific failure, runnable from the app.
 ///
 /// Only ever populated for causes with an exact, idempotent remedy — installing
@@ -537,19 +550,33 @@ impl RunState {
         self.artifacts.get(key).map(|s| s.as_str()).unwrap_or("")
     }
 
+    /// Whether `id` stood aside for the other steps, and has yet to go again.
+    pub fn is_later(&self, id: &str) -> bool {
+        self.artifact(LATER) == id
+    }
+
+    /// `id` is settled, or starts over: it no longer stands aside.
+    pub fn clear_later(&mut self, id: &str) {
+        if self.is_later(id) {
+            self.artifacts.remove(LATER);
+        }
+    }
+
     /// The next node whose dependencies are all satisfied. Returns nodes in
-    /// declaration order; the graph permits running the whole ready set at
+    /// declaration order, one that stood aside last; the graph permits running the whole ready set at
     /// once, but this first version executes one at a time.
     pub fn next_ready(&self, graph: &Graph) -> Option<NodeSpec> {
-        graph
-            .nodes
-            .iter()
-            .find(|n| {
+        let ready = || {
+            graph.nodes.iter().filter(|n| {
                 self.status(&n.id) == NodeStatus::Pending
                     && n.deps
                         .iter()
                         .all(|d| matches!(self.status(d), NodeStatus::Done | NodeStatus::Bypassed))
             })
+        };
+        ready()
+            .find(|n| !self.is_later(&n.id))
+            .or_else(|| ready().next())
             .cloned()
     }
 
@@ -576,8 +603,9 @@ impl RunState {
                 // every one of those dead, running it is a model call nobody
                 // reads — and while it runs, a run that has already failed
                 // reads as still going. A deterministic step may do something
-                // in its own right, so it is left to run.
-                let pointless = node.kind == NodeKind::Model && {
+                // in its own right, so it is left to run — unless it stood
+                // aside, and all that is left of it is a wait.
+                let pointless = (node.kind == NodeKind::Model || self.is_later(&node.id)) && {
                     let mut dependents = graph
                         .nodes
                         .iter()
@@ -602,10 +630,36 @@ impl RunState {
         }
     }
 
-    /// Puts a settled node back in the queue, along with everything that was
-    /// blocked behind it, so a run can continue after the cause was fixed
-    /// rather than starting over.
-    pub fn retry_from(&mut self, id: &str, graph: &Graph) {
+    /// Puts the steps that read a pull request's diff back in the queue, those
+    /// that ran. One skipped stays skipped, and any other step stays done: a
+    /// command someone put in the flow must not run twice.
+    pub fn review_again(&mut self, graph: &Graph) {
+        for node in &graph.nodes {
+            let reads_diff = matches!(
+                node.step,
+                Step::PrDiff | Step::Analyse | Step::SecondOpinion | Step::Lenses
+            );
+            if reads_diff && self.status(&node.id) == NodeStatus::Done {
+                self.requeue(&node.id);
+            }
+        }
+    }
+
+    /// Puts `merge` back in the queue, behind a fresh look at the checks and
+    /// a fresh review.
+    pub fn look_again(&mut self, merge: &str, graph: &Graph) {
+        for node in &graph.nodes {
+            if node.step == Step::PrStatus && self.status(&node.id) == NodeStatus::Done {
+                self.requeue(&node.id);
+            }
+        }
+        self.review_again(graph);
+        self.requeue(merge);
+        self.set_status(merge, NodeStatus::Pending);
+    }
+
+    /// `id` waits its turn again, with nothing left of its last go.
+    fn requeue(&mut self, id: &str) {
         self.decisions.remove(id);
         if let Some(run) = self.runs.get_mut(id) {
             run.summary.clear();
@@ -617,6 +671,14 @@ impl RunState {
             run.approved_by.clear();
             self.set_status(id, NodeStatus::Pending);
         }
+    }
+
+    /// Puts a settled node back in the queue, along with everything that was
+    /// blocked behind it, so a run can continue after the cause was fixed
+    /// rather than starting over.
+    pub fn retry_from(&mut self, id: &str, graph: &Graph) {
+        self.clear_later(id);
+        self.requeue(id);
         // Free every blocked node, then work out from scratch which of them
         // are still blocked. The blanket un-block on its own is wrong: with
         // two independent failures, retrying one would also free the nodes
@@ -638,6 +700,7 @@ impl RunState {
     /// run with no account of why the step did not run.
     pub fn bypass(&mut self, id: &str, graph: &Graph) {
         self.decisions.remove(id);
+        self.clear_later(id);
         self.set_status(id, NodeStatus::Bypassed);
         {
             let run = self.runs.entry(id.to_string()).or_default();

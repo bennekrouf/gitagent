@@ -767,7 +767,93 @@ pub(super) fn azure_not_completed(number: &str, pr: &serde_json::Value) -> StepF
     StepFailure::from(message)
 }
 
-pub(super) async fn merge(repo: &str, state: &RunState) -> Result<StepOutcome, StepFailure> {
+/// The commit the merge step `node` must find, or empty for any.
+///
+/// Approved by a trusted run or Trust all, nobody looked before the merge, so
+/// it is tied to the commit whose checks were read. A person's own merge is
+/// not: fixes offered here, such as bringing the base in, push and then merge
+/// again.
+pub(super) fn tied_to<'a>(state: &'a RunState, node: &str, trust_all: bool) -> &'a str {
+    let unseen = state
+        .runs
+        .get(node)
+        .is_some_and(|r| !r.approved_by.is_empty());
+    if unseen || trust_all {
+        state.artifact("checks_head")
+    } else {
+        ""
+    }
+}
+
+/// The merge command, refused by GitHub when the pull request is no longer on
+/// `checked`. Empty merges whatever is there.
+pub(super) fn merge_args<'a>(number: &'a str, checked: &'a str) -> Vec<&'a str> {
+    let mut args = vec!["pr", "merge", number, "--squash", "--delete-branch"];
+    if !checked.is_empty() {
+        args.extend(["--match-head-commit", checked]);
+    }
+    args
+}
+
+/// Whether pull request `number` is on another commit than `checked`. Asked
+/// rather than read from the refusal, whose words are GitHub's to change.
+async fn moved_past(repo: &str, number: &str, checked: &str) -> bool {
+    git::run(
+        repo,
+        "gh",
+        &[
+            "pr",
+            "view",
+            number,
+            "--json",
+            "headRefOid",
+            "-q",
+            ".headRefOid",
+        ],
+    )
+    .await
+    .is_ok_and(|now| !now.trim().is_empty() && now.trim() != checked)
+}
+
+/// How many times one run goes back over a pull request that keeps moving.
+const MERGE_ROUNDS: usize = 3;
+
+/// Commits arrived after the last look at the checks: nothing was merged, and
+/// the run reads them before it tries again.
+pub(super) fn merge_moved(
+    number: &str,
+    state: &RunState,
+    refusal: &str,
+) -> Result<StepOutcome, StepFailure> {
+    let round = state.artifact("merge_rounds").parse().unwrap_or(0) + 1;
+    if round > MERGE_ROUNDS {
+        return Err(StepFailure::from(format!(
+            "#{number} was not merged: commits keep being pushed to it, each time after its \
+             checks were read. Someone is still working on it. Start Review \u{2192} Merge \
+             again once they are done.\n\n{refusal}"
+        )));
+    }
+    Ok(StepOutcome {
+        summary: "new commits \u{2014} checking and analysing them first".into(),
+        log: format!(
+            "Commits were pushed to #{number} just before the merge, so nothing was merged. \
+             Their checks and the change are read again, then the merge is tried again."
+        ),
+        artifacts: vec![
+            (LOOK_AGAIN.into(), String::new()),
+            ("merge_rounds".into(), round.to_string()),
+        ],
+        nothing_to_do: false,
+        items: vec![],
+        remedies: vec![],
+    })
+}
+
+pub(super) async fn merge(
+    repo: &str,
+    state: &RunState,
+    node: &str,
+) -> Result<StepOutcome, StepFailure> {
     let forge = Forge::from_key(state.artifact("forge"));
     let number = state.artifact("pr_number").to_string();
     // A merge of the base still open here — "Bring the base in" stopped on
@@ -789,19 +875,19 @@ pub(super) async fn merge(repo: &str, state: &RunState) -> Result<StepOutcome, S
         }
     }
 
+    let checked = tied_to(state, node, crate::services::store::trust_all());
     let out = match forge {
-        Forge::GitHub => match git::run(
-            repo,
-            "gh",
-            &["pr", "merge", &number, "--squash", "--delete-branch"],
-        )
-        .await
-        .inspect(|_| git::forget_prs(repo))
+        Forge::GitHub => match git::run(repo, "gh", &merge_args(&number, checked))
+            .await
+            .inspect(|_| git::forget_prs(repo))
         {
             Ok(out) => out,
             Err(e) => match merged_anyway(repo, &number, state.artifact("pr_head"), &e).await {
                 Some(out) => out,
                 None => {
+                    if !checked.is_empty() && moved_past(repo, &number, checked).await {
+                        return merge_moved(&number, state, &e);
+                    }
                     if is_policy_hold(&e) {
                         let hold = Hold::read(repo, &number).await;
                         if hold.failed.is_empty() {

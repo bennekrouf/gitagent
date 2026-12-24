@@ -343,7 +343,8 @@ pub(super) async fn drive(
         // cancels it: an in-flight request is dropped, and `git` children are
         // spawned `kill_on_drop`.
         let result = {
-            let step = flow::execute(&node, &repo, &cfg_snapshot, &state, &mut push_line);
+            let trust = || trusted::Trust::now(trusted.peek().contains(&key));
+            let step = flow::execute(&node, &repo, &cfg_snapshot, &state, &trust, &mut push_line);
             tokio::pin!(step);
             loop {
                 tokio::select! {

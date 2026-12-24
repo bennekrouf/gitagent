@@ -203,6 +203,7 @@ pub(super) fn review_hub(graph: &Graph, state: &RunState, lenses: &Lenses) -> Op
     if let Some(n) = graph.nodes.iter().find(|n| n.step == Step::PrStatus) {
         let (tone, note) = match status(&n.id) {
             NodeStatus::Running => (Tone::Working, "reading checks"),
+            NodeStatus::Pending if state.is_later(&n.id) => (Tone::Waiting, "checks running"),
             NodeStatus::Done => match state.artifact("checks_state") {
                 "passing" => (Tone::Good, "checks pass"),
                 "failing" => (Tone::Bad, "checks failing"),

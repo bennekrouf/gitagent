@@ -90,8 +90,17 @@ async fn work_out(repo: &str, pr: &PrBrief) -> Hint {
 }
 
 /// `…/actions/runs/<run>/job/<job>` → `<job>`.
-fn job_id(url: &str) -> Option<String> {
-    let (_, rest) = url.split_once("/job/")?;
+pub(crate) fn job_id(url: &str) -> Option<String> {
+    id_after(url, "/job/")
+}
+
+/// `…/actions/runs/<run>/job/<job>` → `<run>`, for `gh run rerun`.
+pub(crate) fn run_id(url: &str) -> Option<String> {
+    id_after(url, "/actions/runs/")
+}
+
+fn id_after(url: &str, marker: &str) -> Option<String> {
+    let (_, rest) = url.split_once(marker)?;
     let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     (!id.is_empty()).then_some(id)
 }

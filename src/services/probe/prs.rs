@@ -379,9 +379,21 @@ pub(crate) fn waiting_checks(value: &serde_json::Value) -> Option<Waiting> {
 /// integrations. A name reported twice — a re-run, a matrix leg — is listed
 /// once, with the first link.
 pub(crate) fn failed_checks(value: &serde_json::Value) -> Vec<FailedCheck> {
+    checks_where(value, has_failed)
+}
+
+/// The checks that have not finished, queued ones included, listed the same way.
+pub(crate) fn unfinished_checks(value: &serde_json::Value) -> Vec<FailedCheck> {
+    checks_where(value, is_pending)
+}
+
+fn checks_where(
+    value: &serde_json::Value,
+    wanted: fn(&serde_json::Value) -> bool,
+) -> Vec<FailedCheck> {
     let mut out: Vec<FailedCheck> = vec![];
     for check in value.as_array().into_iter().flatten() {
-        if !has_failed(check) {
+        if !wanted(check) {
             continue;
         }
         let name = check["name"]

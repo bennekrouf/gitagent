@@ -15,7 +15,10 @@
 
 use super::flow::{self, StepFailure, StepOutcome};
 use super::flowdef::FlowBook;
-use super::graph::{Graph, NodeKind, NodeSpec, NodeStatus, ProposalItem, Remedy, RunState, Step};
+use super::graph::{
+    Graph, NodeKind, NodeSpec, NodeStatus, ProposalItem, Remedy, RunState, Step, LATER, LOOK_AGAIN,
+    REVIEW_AGAIN,
+};
 use super::llm::LlmConfig;
 use super::{busy, forge, git, live, probe, release, store, trusted};
 use crate::telemetry;
@@ -140,7 +143,32 @@ pub fn settle(
     node: &str,
     result: Result<StepOutcome, StepFailure>,
 ) {
+    state.clear_later(node);
     match result {
+        // The pull request moved on under the merge: round again, on what it
+        // is now.
+        Ok(outcome) if outcome.artifacts.iter().any(|(k, _)| k == LOOK_AGAIN) => {
+            state.artifacts.extend(outcome.artifacts);
+            state.artifacts.remove(LOOK_AGAIN);
+            state.look_again(node, graph);
+            let entry = state.runs.entry(node.into()).or_default();
+            entry.summary = outcome.summary;
+            entry.log = outcome.log;
+        }
+        // It stood aside: back in the queue, behind the steps that can go.
+        Ok(outcome) if outcome.artifacts.iter().any(|(k, _)| k == LATER) => {
+            state.artifacts.extend(outcome.artifacts);
+            state.artifacts.insert(LATER.into(), node.into());
+            if state.artifacts.remove(REVIEW_AGAIN).is_some() {
+                state.review_again(graph);
+            }
+            state.set_status(node, NodeStatus::Pending);
+            let entry = state.runs.entry(node.into()).or_default();
+            entry.summary = outcome.summary;
+            entry.log = outcome.log;
+            // The steps after it may be dead already, and with them the wait.
+            state.propagate_block(graph);
+        }
         Ok(outcome) => {
             let nothing = outcome.nothing_to_do;
             for (k, v) in outcome.artifacts {
@@ -699,7 +727,9 @@ impl Run {
         if !bypass_unneeded(&mut self.state, node, &cfg) {
             let resolved = self.state.resolved_for(node);
             let progress = self.progress;
-            let result = flow::execute(node, &self.repo, &cfg, &resolved, &mut |line| {
+            let by_run = self.trusted && self.held.is_none();
+            let trust = || trusted::Trust::now(by_run);
+            let result = flow::execute(node, &self.repo, &cfg, &resolved, &trust, &mut |line| {
                 progress(Progress::Line(line))
             })
             .await;
@@ -720,6 +750,150 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settles `node` green, standing aside when `later`.
+    fn done(state: &mut RunState, graph: &Graph, node: &str, later: bool) {
+        let mut outcome = StepOutcome::default();
+        if later {
+            outcome.artifacts.push((LATER.into(), String::new()));
+        }
+        settle(state, graph, node, Ok(outcome));
+    }
+
+    fn review_flow() -> Graph {
+        FlowBook::defaults()
+            .flows
+            .iter()
+            .find(|f| f.id == "review_and_merge")
+            .expect("shipped")
+            .to_graph()
+    }
+
+    #[test]
+    fn the_change_is_analysed_while_the_checks_run() {
+        let graph = review_flow();
+        let mut s = RunState::default();
+        let mut order = vec![];
+        while let Some(node) = s.next_ready(&graph) {
+            let first = !order.contains(&node.id);
+            order.push(node.id.clone());
+            done(&mut s, &graph, &node.id, first && node.id == "pr_status");
+        }
+        assert_eq!(
+            order,
+            [
+                "preflight",
+                "find_pr",
+                "pr_status",
+                "pr_diff",
+                "analyse",
+                "second_opinion",
+                "lenses",
+                "pr_status",
+                "merge",
+                "sync"
+            ]
+        );
+        assert!(s.is_finished(&graph));
+        assert_eq!(s.artifact(LATER), "", "nothing stands aside any more");
+    }
+
+    #[test]
+    fn new_commits_send_the_review_round_again_and_nothing_else() {
+        let graph = review_flow();
+        let mut s = RunState::default();
+        for node in ["preflight", "find_pr"] {
+            done(&mut s, &graph, node, false);
+        }
+        done(&mut s, &graph, "pr_status", true);
+        for node in ["pr_diff", "analyse", "lenses"] {
+            done(&mut s, &graph, node, false);
+        }
+        s.bypass("second_opinion", &graph);
+
+        let outcome = StepOutcome {
+            artifacts: vec![
+                (LATER.into(), String::new()),
+                (REVIEW_AGAIN.into(), String::new()),
+            ],
+            ..Default::default()
+        };
+        settle(&mut s, &graph, "pr_status", Ok(outcome));
+
+        let mut order = vec![];
+        while let Some(node) = s.next_ready(&graph) {
+            order.push(node.id.clone());
+            done(&mut s, &graph, &node.id, false);
+        }
+        assert_eq!(
+            order,
+            ["pr_diff", "analyse", "lenses", "pr_status", "merge", "sync"],
+            "a reviewer that was skipped stays skipped"
+        );
+    }
+
+    #[test]
+    fn a_merge_refused_over_new_commits_goes_round_again_and_is_approved_again() {
+        let graph = review_flow();
+        let mut s = RunState::default();
+        while let Some(node) = s.next_ready(&graph) {
+            if node.id == "merge" {
+                break;
+            }
+            done(&mut s, &graph, &node.id, false);
+        }
+        s.decisions.insert("merge".into(), true);
+        let refused = StepOutcome {
+            artifacts: vec![(LOOK_AGAIN.into(), String::new())],
+            ..Default::default()
+        };
+        settle(&mut s, &graph, "merge", Ok(refused));
+        assert!(
+            !s.decisions.contains_key("merge"),
+            "the yes was for the old commit"
+        );
+        assert!(!s.is_finished(&graph));
+
+        let mut order = vec![];
+        while let Some(node) = s.next_ready(&graph) {
+            order.push(node.id.clone());
+            done(&mut s, &graph, &node.id, false);
+        }
+        assert_eq!(
+            order,
+            [
+                "pr_status",
+                "pr_diff",
+                "analyse",
+                "second_opinion",
+                "lenses",
+                "merge",
+                "sync"
+            ]
+        );
+        assert_eq!(s.artifact(LOOK_AGAIN), "");
+    }
+
+    #[test]
+    fn checks_are_not_waited_for_once_the_review_failed() {
+        let graph = review_flow();
+        let mut s = RunState::default();
+        for (node, later) in [
+            ("preflight", false),
+            ("find_pr", false),
+            ("pr_status", true),
+        ] {
+            done(&mut s, &graph, node, later);
+        }
+        settle(&mut s, &graph, "pr_diff", Err("no diff".into()));
+        assert_eq!(s.next_ready(&graph).map(|n| n.id), None);
+
+        // Fixed and retried, the wait comes back with the rest.
+        s.retry_from("pr_diff", &graph);
+        assert_eq!(s.next_ready(&graph).unwrap().id, "pr_diff");
+        done(&mut s, &graph, "pr_diff", false);
+        assert_eq!(s.next_ready(&graph).unwrap().id, "analyse");
+    }
 
     #[test]
     fn a_trusted_run_presses_only_a_way_on_marked_safe_and_only_once() {

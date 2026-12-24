@@ -387,9 +387,10 @@ pub(super) fn trust_all(turn_off: bool) -> Value {
         "trust_all": store::trust_all(),
         "note": if store::trust_all() {
             "On: every run approves every step itself, release notes and release scripts \
-             included, merges whatever the analysis found and does not wait for CI that is \
-             still running. It stops only at a merge whose CI failed. Only the user can turn it \
-             on, in the GitAgent window; pass turn_off: true to turn it off."
+             included, and merges whatever the analysis found. A merge or a release \
+             waits up to two hours for its checks, runs failed ones again, twice at most, \
+             unless the code is at fault, and stops only if they still have not passed. Only the user can turn it on, in the GitAgent window; pass \
+             turn_off: true to turn it off."
         } else {
             "Off: runs ask, unless started with trusted: true or approved with \
              stop_asking: true. Only the user can turn it on, in the GitAgent window."

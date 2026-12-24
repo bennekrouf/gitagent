@@ -22,8 +22,9 @@ use serde_json::json;
 use super::flow::{self, StepFailure, StepOutcome};
 use super::forge::{self, Forge, Scope};
 use super::git;
-use super::graph::{Remedy, RunState, Step};
+use super::graph::{NodeSpec, Remedy, RunState, Step, LATER, LOOK_AGAIN, REVIEW_AGAIN};
 use super::llm::{complete_json, Asker, LlmConfig};
+use super::trusted::Trust;
 mod pr;
 pub use pr::*;
 mod sync;
@@ -100,15 +101,16 @@ fn merge_proposal(state: &RunState) -> String {
 }
 
 pub async fn execute(
-    step: Step,
+    node: &NodeSpec,
     repo: &str,
     cfg: &LlmConfig,
     state: &RunState,
+    trust: &dyn Fn() -> Trust,
     asker: &mut Asker<'_>,
 ) -> Result<StepOutcome, StepFailure> {
-    match step {
+    match node.step {
         Step::FindPr => find_pr(repo, state).await,
-        Step::PrStatus => pr_status(repo, state).await,
+        Step::PrStatus => pr_status(repo, state, trust, asker.on_line).await,
         Step::PrDiff => pr_diff(repo, state).await,
         Step::Analyse => analyse(cfg, state, asker, REGRESSIONS, "").await,
         // The same review, asked of the second model. The step is only ever
@@ -118,7 +120,7 @@ pub async fn execute(
         }
         // Likewise only reached with at least one lens turned on.
         Step::Lenses => lenses(cfg, state, asker).await,
-        Step::Merge => merge(repo, state).await,
+        Step::Merge => merge(repo, state, &node.id).await,
         Step::Sync => sync(repo, state).await,
         _ => Err(StepFailure::from("step does not belong to this flow")),
     }

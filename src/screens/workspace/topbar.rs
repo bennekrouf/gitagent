@@ -78,9 +78,9 @@ pub(super) fn topbar(
             button {
                 class: if *global_trust.read() { "kit-btn kit-on" } else { "kit-btn" },
                 title: if *global_trust.read() {
-                    "Every repository and every flow approves its own steps, release notes, releases and merges included. Only a merge whose CI failed stops for you. Click to go back to approving each one yourself."
+                    "Every repository and every flow approves its own steps, release notes, releases and merges included. Failed checks are run again when the code is not at fault. Only a merge or a release whose checks keep failing or never finish stops for you. Click to go back to approving each one yourself."
                 } else {
-                    "Trust every repository and every flow: runs approve every step themselves, release notes, releases and merges included, and wait for CI rather than asking. Only a merge whose CI failed stops for you."
+                    "Trust every repository and every flow: runs approve every step themselves, release notes, releases and merges included, and wait for CI rather than asking. Failed checks are run again when the code is not at fault. Only a merge or a release whose checks keep failing or never finish stops for you."
                 },
                 onclick: move |_| {
                     let on = !*global_trust.read();

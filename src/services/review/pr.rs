@@ -265,7 +265,12 @@ pub(super) fn distil_log(raw: &str, context: usize) -> String {
         .replace("##[error]", "")
 }
 
-pub(super) async fn pr_status(repo: &str, state: &RunState) -> Result<StepOutcome, StepFailure> {
+pub(super) async fn pr_status(
+    repo: &str,
+    state: &RunState,
+    trust: &dyn Fn() -> Trust,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<StepOutcome, StepFailure> {
     let forge = Forge::from_key(state.artifact("forge"));
     if forge == Forge::AzureDevOps {
         return azure_pr_status(repo, state).await;
@@ -292,16 +297,214 @@ pub(super) async fn pr_status(repo: &str, state: &RunState) -> Result<StepOutcom
         });
     }
 
+    // Set by this step's first go, when it stood aside for the analysis.
+    let earlier = (!state.artifact(LATER).is_empty()).then(|| Earlier {
+        reruns: state.artifact("checks_reruns").parse().unwrap_or(0),
+        head: state.artifact("checks_head").to_string(),
+        rounds: state.artifact("review_rounds").parse().unwrap_or(0),
+    });
+    let waiting_on = earlier.as_ref().map(|e| e.head.clone());
+    settle_checks_first(
+        earlier,
+        || github_status(repo, state),
+        || trust().waits(),
+        &mut async |what: Settle, reruns: &mut usize, wait: bool| {
+            if let Settle::Appear = what {
+                // Only GitHub Actions is known to be on its way; a repository
+                // without it may simply have no checks.
+                if !std::path::Path::new(repo)
+                    .join(".github/workflows")
+                    .is_dir()
+                {
+                    return Err(String::new());
+                }
+                if wait {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                }
+                return Ok(());
+            }
+            let runs = match what {
+                Settle::Wait | Settle::Appear => None,
+                Settle::Rerun(failed) => {
+                    let error = flow::error_in_code(repo, &failed).await;
+                    Some(flow::rerunnable(&failed, error.as_deref()))
+                }
+            };
+            let pr = format!("#{}", state.artifact("pr_number"));
+            let head = waiting_on.as_deref();
+            flow::settle_checks(repo, &pr, runs, reruns, wait, head, trust, on_line).await
+        },
+    )
+    .await
+}
+
+/// What `settle_checks_first` asks to have done about a pull request's checks.
+pub(super) enum Settle {
+    /// These failed: run them again, and wait.
+    Rerun(Vec<crate::services::probe::FailedCheck>),
+    /// They are still going.
+    Wait,
+    /// None is listed. GitHub takes some seconds to list those of a pull
+    /// request just opened, which is when a trusted run gets here.
+    Appear,
+}
+
+/// Looks taken for checks to appear before believing there are none.
+const APPEAR_LOOKS: usize = 4;
+
+/// One look at the checks: what the step reports, and which ones failed.
+pub(super) struct Look {
+    pub outcome: StepOutcome,
+    pub state: &'static str,
+    pub failed: Vec<crate::services::probe::FailedCheck>,
+    /// The commit they ran on.
+    pub head: String,
+}
+
+/// What the step's last go left for this one.
+pub(super) struct Earlier {
+    pub reruns: usize,
+    pub head: String,
+    /// How many times new commits had the change analysed again.
+    pub rounds: usize,
+}
+
+/// How many times one run analyses a pull request again for new commits: past
+/// it someone is still working on it, and each round is a model call or more.
+const REVIEW_ROUNDS: usize = 3;
+
+/// Looks at the checks, and in a trusted run goes on only once they are over:
+/// waits for running ones, and under Trust all has failed ones run again until
+/// they pass or it is the person's turn.
+///
+/// The first go (`earlier` is `None`) never waits. It starts what is to run
+/// again and stands aside, so the change is analysed while GitHub works; the
+/// second go does the waiting. Commits pushed meanwhile make it a first go
+/// again, on those: they are analysed, up to `REVIEW_ROUNDS` times.
+///
+/// A red result stands even while a re-run is still going: running checks may
+/// yet pass, these are known to have failed.
+pub(super) async fn settle_checks_first<F>(
+    earlier: Option<Earlier>,
+    mut look: impl FnMut() -> F,
+    trusted: impl Fn() -> bool,
+    settle: &mut impl AsyncFnMut(Settle, &mut usize, bool) -> Result<(), String>,
+) -> Result<StepOutcome, StepFailure>
+where
+    F: std::future::Future<Output = Result<Look, StepFailure>>,
+{
+    let mut reruns = earlier.as_ref().map_or(0, |e| e.reruns);
+    let mut empty_looks = 0;
+    let mut red: Option<StepOutcome> = None;
+    loop {
+        let seen = look().await?;
+        let rounds = earlier.as_ref().map_or(0, |e| e.rounds);
+        let moved = earlier.as_ref().is_some_and(|e| e.head != seen.head);
+        let again = moved && rounds < REVIEW_ROUNDS && trusted();
+        if again {
+            // Another commit, another set of checks.
+            reruns = 0;
+        }
+        let what = match seen.state {
+            "failing" => {
+                red = Some(seen.outcome.clone());
+                Some(Settle::Rerun(seen.failed.clone()))
+            }
+            "pending" => Some(Settle::Wait),
+            "none" if empty_looks < APPEAR_LOOKS => {
+                empty_looks += 1;
+                Some(Settle::Appear)
+            }
+            _ => None,
+        };
+        if again {
+            // Whether a re-run started is for the next go to find out: the
+            // new commits are analysed either way.
+            if let Some(what) = what {
+                let _ = settle(what, &mut reruns, false).await;
+            }
+            return Ok(stand_aside(&seen, reruns, Some(rounds + 1)));
+        }
+        let Some(what) = what else {
+            return Ok(unread_commits(seen.outcome, moved));
+        };
+        let tried = if trusted() {
+            match settle(what, &mut reruns, earlier.is_some()).await {
+                Ok(()) if earlier.is_none() => return Ok(stand_aside(&seen, reruns, None)),
+                Ok(()) => continue,
+                Err(why) => why,
+            }
+        } else {
+            String::new()
+        };
+        let mut outcome = red.unwrap_or(seen.outcome);
+        if !tried.is_empty() {
+            outcome.log = format!("{tried}\n\n{}", outcome.log);
+        }
+        outcome.artifacts.push(("checks_tried".into(), tried));
+        return Ok(unread_commits(outcome, moved));
+    }
+}
+
+/// The outcome that lets the other steps go first. `round` is set when they go
+/// again, for commits they have not read, and says how many times that makes.
+fn stand_aside(seen: &Look, reruns: usize, round: Option<usize>) -> StepOutcome {
+    let mut artifacts = vec![
+        (LATER.into(), String::new()),
+        ("checks_reruns".into(), reruns.to_string()),
+        ("checks_head".into(), seen.head.clone()),
+        ("review_rounds".into(), round.unwrap_or(0).to_string()),
+    ];
+    let (summary, why) = if round.is_some() {
+        artifacts.push((REVIEW_AGAIN.into(), String::new()));
+        (
+            "new commits \u{2014} analysing the change again",
+            "New commits were pushed to this pull request, so the change is analysed again \
+             before this step goes on.",
+        )
+    } else {
+        (
+            "checks running \u{2014} the review goes on meanwhile",
+            "The checks have not finished. The other steps go first, then this one waits for \
+             them.",
+        )
+    };
+    StepOutcome {
+        summary: summary.into(),
+        log: format!("{why}\n\n{}", seen.outcome.log),
+        artifacts,
+        nothing_to_do: false,
+        items: vec![],
+        remedies: vec![],
+    }
+}
+
+/// Says so when commits were pushed that the analysis was not run again for:
+/// too many rounds of it already, or the run is no longer trusted.
+fn unread_commits(mut outcome: StepOutcome, moved: bool) -> StepOutcome {
+    if moved {
+        outcome.summary = format!("{} \u{b7} new commits not analysed", outcome.summary);
+        outcome.log = format!(
+            "Commits were pushed to this pull request while its checks ran. The checks \
+             cover them; the analysis was made before and does not.\n\n{}",
+            outcome.log
+        );
+    }
+    outcome
+        .artifacts
+        .push(("commits_unread".into(), moved.to_string()));
+    outcome
+}
+
+/// Reads a GitHub pull request's checks and whether it can merge.
+async fn github_status(repo: &str, state: &RunState) -> Result<Look, StepFailure> {
     // `find_pr` already resolved which PR this run is about — reusing that
     // number here (rather than a bare `gh pr view`, which re-resolves off
     // the checked-out branch) is what lets this step work for a PR picked
     // from the sidebar's list, not just the one the local branch happens to
     // have open.
     let number = state.artifact("pr_number");
-    // One look, never a wait: checks still running are reported as pending
-    // and the run goes on. Under Trust all the merge then goes ahead; if the
-    // base branch requires those checks, GitHub refuses it and the merge
-    // step offers to hand it to auto-merge.
+    // One look: waiting, which only a trusted run does, is `settle_checks_first`'s.
     let out = git::run(
         repo,
         "gh",
@@ -310,7 +513,7 @@ pub(super) async fn pr_status(repo: &str, state: &RunState) -> Result<StepOutcom
             "view",
             number,
             "--json",
-            "statusCheckRollup,mergeable,mergeStateStatus",
+            "statusCheckRollup,mergeable,mergeStateStatus,headRefOid",
         ],
     )
     .await?;
@@ -392,18 +595,29 @@ pub(super) async fn pr_status(repo: &str, state: &RunState) -> Result<StepOutcom
         });
     }
 
-    Ok(StepOutcome {
+    let outcome = StepOutcome {
         summary: format!("{state_word} · {merge_state}"),
         log: format!("{summary}\n\nmergeable:   {mergeable}\nmerge state: {merge_state}\n{detail}"),
         artifacts: vec![
             ("checks_summary".into(), summary),
             ("checks_detail".into(), detail),
             ("checks_state".into(), state_word.into()),
+            // What a merge nobody looked at is tied to.
+            (
+                "checks_head".into(),
+                value["headRefOid"].as_str().unwrap_or_default().into(),
+            ),
             ("merge_state".into(), merge_state),
         ],
         nothing_to_do: false,
         items: vec![],
         remedies: vec![],
+    };
+    Ok(Look {
+        outcome,
+        state: state_word,
+        failed: crate::services::probe::failed_checks(&value["statusCheckRollup"]),
+        head: value["headRefOid"].as_str().unwrap_or_default().to_string(),
     })
 }
 
@@ -543,13 +757,12 @@ fn tally(value: &serde_json::Value) -> Tally {
                 .as_str()
                 .or_else(|| check["context"].as_str())
                 .unwrap_or("check");
-            let status = check["status"].as_str().unwrap_or("");
             let conclusion = check["conclusion"]
                 .as_str()
                 .or_else(|| check["state"].as_str())
                 .unwrap_or("");
 
-            let verdict = if status == "IN_PROGRESS" || status == "QUEUED" || status == "PENDING" {
+            let verdict = if crate::services::probe::is_pending(check) {
                 pending += 1;
                 "pending"
             } else if matches!(conclusion, "SUCCESS" | "NEUTRAL" | "SKIPPED") {

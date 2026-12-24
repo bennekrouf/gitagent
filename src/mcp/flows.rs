@@ -39,8 +39,9 @@ pub(super) fn tools() -> Value {
                     "pr": { "type": "string", "description": "Pull request number, for a \
                                                               review flow." },
                     "trusted": { "type": "boolean", "description": "Only when the user asked \
-                        for a trusted run: GitAgent approves what its Trusted run would, holds \
-                        at the rest (anything risky, any script or deploy, release notes), and continues into the next flow the repository needs. \
+                        for a trusted run: GitAgent approves what its Trusted run would, waits \
+                        up to two hours for a pull request's checks before its merge, holds at the \
+                        rest (anything risky, any script or deploy, release notes), and continues into the next flow the repository needs. \
                         Already on if the user turned on Trust all in the GitAgent window." },
                     "fixing": { "type": "integer", "description": "A failed run's id, when \
                         this flow is the fix its failed step offers: a `fixes` entry with \

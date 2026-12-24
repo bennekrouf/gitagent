@@ -840,7 +840,7 @@ async fn a_merge_refused_over_uncommitted_changes_offers_commit_and_pr() {
 
     let mut state = RunState::default();
     state.artifacts.insert("pr_number".into(), "145".into());
-    let refused = merge(&repo, &state)
+    let refused = merge(&repo, &state, "merge")
         .await
         .expect_err("never merged with edits in the tree");
     assert!(refused.message.contains("en.json"), "{}", refused.message);
@@ -1290,4 +1290,248 @@ fn closing_as_superseded_abandons_the_merge_only_once_the_close_went_through() {
 #[test]
 fn the_finish_guard_starts_its_superseded_message_with_the_marker() {
     assert!(KEEPS_THE_CHANGE.contains(&format!("printf '{NOTHING_LEFT}")));
+}
+
+/// Runs `settle_checks_first` over what each look sees, with `settle` answering each
+/// time it is asked: the state reported, what was tried, and what was asked.
+async fn settled(
+    looks: &[&'static str],
+    trusted: bool,
+    answers: &[Result<(), &str>],
+) -> (String, String, Vec<&'static str>) {
+    let mut looks = looks.iter();
+    let mut answers = answers.iter();
+    let mut asked = vec![];
+    let outcome = pr::settle_checks_first(
+        // The second go, the one that waits.
+        Some(pr::Earlier {
+            reruns: 0,
+            head: "abc".into(),
+            rounds: 0,
+        }),
+        || {
+            let state = *looks.next().expect("one look too many");
+            let mut outcome = crate::services::flow::StepOutcome::nothing(state);
+            outcome.artifacts = vec![("checks_state".into(), state.into())];
+            async move {
+                Ok(pr::Look {
+                    outcome,
+                    state,
+                    failed: vec![],
+                    head: "abc".into(),
+                })
+            }
+        },
+        || trusted,
+        &mut async |what: pr::Settle, _: &mut usize, wait: bool| {
+            assert!(wait);
+            asked.push(match what {
+                pr::Settle::Rerun(_) => "rerun",
+                pr::Settle::Wait => "wait",
+                pr::Settle::Appear => "appear",
+            });
+            answers
+                .next()
+                .expect("asked once too often")
+                .map_err(String::from)
+        },
+    )
+    .await
+    .expect("the step reports, it does not fail");
+    let get = |key: &str| {
+        outcome
+            .artifacts
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    (get("checks_state"), get("checks_tried"), asked)
+}
+
+#[tokio::test]
+async fn trust_all_runs_a_red_pull_requests_checks_again_before_the_merge() {
+    let (state, tried, asked) = settled(&["failing", "passing"], true, &[Ok(())]).await;
+    assert_eq!((state.as_str(), tried.as_str()), ("passing", ""));
+    assert_eq!(asked, ["rerun"]);
+
+    // Without Trust all the red result is only reported.
+    let (state, _, asked) = settled(&["failing"], false, &[]).await;
+    assert_eq!(state, "failing");
+    assert!(asked.is_empty());
+
+    // Nor does it wait then.
+    let (state, _, asked) = settled(&["pending"], false, &[]).await;
+    assert_eq!(state, "pending");
+    assert!(asked.is_empty());
+}
+
+#[tokio::test]
+async fn trust_all_waits_for_a_first_run_before_the_merge() {
+    // Just opened: not listed yet, then running, then done.
+    let looks = ["none", "pending", "passing"];
+    let (state, _, asked) = settled(&looks, true, &[Ok(()), Ok(())]).await;
+    assert_eq!(state, "passing");
+    assert_eq!(asked, ["appear", "wait"]);
+
+    // A first run that fails gets the same second try as one already red.
+    let looks = ["pending", "failing", "passing"];
+    let (state, _, asked) = settled(&looks, true, &[Ok(()), Ok(())]).await;
+    assert_eq!(state, "passing");
+    assert_eq!(asked, ["wait", "rerun"]);
+
+    // Given up on: still running, so the merge is held.
+    let (state, tried, _) = settled(&["pending"], true, &[Err("stopped waiting")]).await;
+    assert_eq!(
+        (state.as_str(), tried.as_str()),
+        ("pending", "stopped waiting")
+    );
+
+    // No checks at all is believed after a few looks, or at once without CI.
+    let (state, _, asked) = settled(&["none"; 5], true, &[Ok(()); 4]).await;
+    assert_eq!(state, "none");
+    assert_eq!(asked.len(), 4);
+    let (state, _, _) = settled(&["none"], true, &[Err("")]).await;
+    assert_eq!(state, "none");
+}
+
+#[tokio::test]
+async fn a_rerun_that_never_finishes_still_counts_as_red() {
+    let (state, tried, _) = settled(&["failing"], true, &[Err("stopped waiting")]).await;
+    assert_eq!(
+        (state.as_str(), tried.as_str()),
+        ("failing", "stopped waiting")
+    );
+
+    let (state, _, asked) = settled(
+        &["failing", "pending"],
+        true,
+        &[Ok(()), Err("stopped waiting")],
+    )
+    .await;
+    assert_eq!(state, "failing");
+    assert_eq!(asked, ["rerun", "wait"]);
+}
+
+/// One look at checks in `state` on commit `head`.
+fn looked(state: &'static str, head: &str) -> pr::Look {
+    let mut outcome = crate::services::flow::StepOutcome::nothing(state);
+    outcome.artifacts = vec![("checks_state".into(), state.into())];
+    pr::Look {
+        outcome,
+        state,
+        failed: vec![],
+        head: head.into(),
+    }
+}
+
+#[tokio::test]
+async fn the_first_look_starts_a_rerun_and_stands_aside() {
+    for state in ["failing", "pending", "none"] {
+        let outcome = pr::settle_checks_first(
+            None,
+            || async { Ok(looked(state, "abc")) },
+            || true,
+            &mut async |_: pr::Settle, reruns: &mut usize, wait: bool| {
+                assert!(!wait, "the analysis has not run yet");
+                *reruns += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let has = |k: &str, v: &str| outcome.artifacts.contains(&(k.into(), v.into()));
+        assert!(has(LATER, ""), "{state}");
+        assert!(has("checks_reruns", "1") && has("checks_head", "abc"));
+        assert!(
+            !outcome.artifacts.iter().any(|(k, _)| k == "checks_state"),
+            "nothing is decided yet"
+        );
+    }
+
+    // Nothing to wait for, or nothing a wait would change: settled at once.
+    for (state, answer) in [("passing", Ok(())), ("failing", Err(String::new()))] {
+        let outcome = pr::settle_checks_first(
+            None,
+            || async { Ok(looked(state, "abc")) },
+            || true,
+            &mut async |_: pr::Settle, _: &mut usize, _: bool| answer.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.artifacts.iter().any(|(k, _)| k == LATER));
+    }
+}
+
+#[tokio::test]
+async fn commits_pushed_during_the_wait_are_analysed_again() {
+    // `state` on commit `head`, after `rounds` rounds waiting on `abc`.
+    let go = |state: &'static str, head: &'static str, rounds: usize, trusted: bool| async move {
+        let mut waits = vec![];
+        let outcome = pr::settle_checks_first(
+            Some(pr::Earlier {
+                reruns: 2,
+                head: "abc".into(),
+                rounds,
+            }),
+            || async { Ok(looked(state, head)) },
+            || trusted,
+            &mut async |_: pr::Settle, reruns: &mut usize, wait: bool| {
+                waits.push((*reruns, wait));
+                Err(String::new())
+            },
+        )
+        .await
+        .unwrap();
+        (outcome, waits)
+    };
+    let has = |o: &crate::services::flow::StepOutcome, k: &str, v: &str| {
+        o.artifacts.contains(&(k.into(), v.into()))
+    };
+
+    // Green, running or red, the new commits are read before anything else.
+    for state in ["passing", "pending", "failing"] {
+        let (outcome, waits) = go(state, "def", 0, true).await;
+        assert!(has(&outcome, LATER, "") && has(&outcome, REVIEW_AGAIN, ""));
+        assert!(has(&outcome, "checks_head", "def") && has(&outcome, "review_rounds", "1"));
+        // Re-runs are counted afresh, and nothing is waited for yet.
+        assert!(waits.iter().all(|w| *w == (0, false)), "{waits:?}");
+    }
+
+    // The same commit goes on.
+    let (outcome, _) = go("passing", "abc", 0, true).await;
+    assert!(!has(&outcome, LATER, "") && !outcome.summary.contains("not analysed"));
+
+    // Not for ever, nor once the person took over: said instead.
+    for (rounds, trusted) in [(3, true), (0, false)] {
+        let (outcome, _) = go("passing", "def", rounds, trusted).await;
+        assert!(!has(&outcome, LATER, ""));
+        assert!(outcome.summary.contains("not analysed"));
+    }
+}
+
+#[test]
+fn a_merge_nobody_looked_at_is_tied_to_the_commit_that_was_checked() {
+    let mut state = RunState::default();
+    state.artifacts.insert("checks_head".into(), "abc".into());
+    assert_eq!(tied_to(&state, "merge", false), "", "a person approved it");
+    assert_eq!(tied_to(&state, "merge", true), "abc");
+    state.runs.entry("merge".into()).or_default().approved_by = "a trusted run".into();
+    assert_eq!(tied_to(&state, "merge", false), "abc");
+
+    assert_eq!(merge_args("92", "abc")[5..], ["--match-head-commit", "abc"]);
+    assert!(!merge_args("92", "").contains(&"--match-head-commit"));
+}
+
+#[test]
+fn a_pull_request_that_keeps_moving_is_left_to_the_person() {
+    let mut state = RunState::default();
+    for round in 1..=3 {
+        let outcome = merge_moved("92", &state, "refused").expect("goes round again");
+        assert!(outcome.artifacts.iter().any(|(k, _)| k == LOOK_AGAIN));
+        state.artifacts.extend(outcome.artifacts);
+        assert_eq!(state.artifact("merge_rounds"), round.to_string());
+    }
+    let stopped = merge_moved("92", &state, "refused").unwrap_err();
+    assert!(stopped.message.contains("not merged") && stopped.message.contains("refused"));
 }
