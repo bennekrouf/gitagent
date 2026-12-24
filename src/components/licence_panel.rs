@@ -123,7 +123,7 @@ pub fn LicencePanel(props: LicencePanelProps) -> Element {
                     }
                     p { class: "pro-done-sub", "Licence validated." }
                     p { class: "pro-done-meta",
-                        "{a.credits.left} AI credits left this month"
+                        "{a.credits_left()}"
                         if let Some(r) = renewal {
                             br {}
                             "{r}"
@@ -344,7 +344,7 @@ pub fn LicencePanel(props: LicencePanelProps) -> Element {
 fn PlanDetails(account: Account) -> Element {
     let day = account.period_end_day();
     let renewal = (!day.is_empty()).then(|| {
-        if account.cancel_at_period_end {
+        if !account.renews() {
             format!("Ends on {day}; it won't renew.")
         } else if !account.active {
             // The day is over: "Renews on" a past day reads as a promise.
@@ -360,7 +360,11 @@ fn PlanDetails(account: Account) -> Element {
             if !account.products.is_empty() {
                 p { "Apps included: {account.apps()}" }
             }
-            p { "AI credits left this month: {credits.left} of {credits.granted}" }
+            if account.refills == Some(false) {
+                p { "AI credits left: {credits.left} of {credits.granted}" }
+            } else {
+                p { "AI credits left this month: {credits.left} of {credits.granted}" }
+            }
             if let Some(r) = renewal {
                 p { "{r}" }
             }
