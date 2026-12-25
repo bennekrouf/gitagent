@@ -213,7 +213,10 @@ pub const CATALOGUE: &[StepInfo] = &[
         subtitle: "Checks and mergeability",
         about: "Reads the check rollup and merge state from the forge. GitHub only \
                 so far; on Azure it reports that it did not look rather than \
-                claiming green.",
+                claiming green. In a trusted run it lets the other steps go \
+                first, then waits for the checks to finish. With Trust all on, it \
+                also runs failed ones again, twice at most, unless the code is \
+                at fault.",
         kind: NodeKind::Deterministic,
         reads: &["pr_number"],
         writes: &["checks_summary", "checks_state", "merge_state"],

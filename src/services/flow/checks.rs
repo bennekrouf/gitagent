@@ -2,6 +2,8 @@
 //! scripts, catching up with the remote, and the preflight.
 
 use super::*;
+use crate::services::probe::FailedCheck;
+use std::time::{Duration, Instant};
 
 /// Runs an arbitrary command in the repository.
 ///
@@ -126,6 +128,7 @@ pub(super) async fn run_tests(
 pub(super) async fn run_script(
     node: &NodeSpec,
     repo: &str,
+    trust: &dyn Fn() -> Trust,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<StepOutcome, StepFailure> {
     let command = node.setting("command").trim().to_string();
@@ -138,25 +141,53 @@ pub(super) async fn run_script(
     // A release cuts whatever this copy has, so this copy has to be current
     // first — see `catch_up`.
     let release = is_release(&command);
-    let caught_up = if release { catch_up(repo).await? } else { None };
-    if let Some(note) = &caught_up {
-        on_line(note);
-    }
-    if release {
+    let mut caught_up = None;
+    let mut waited = false;
+    let mut reruns = 0;
+    loop {
+        if !release {
+            break;
+        }
+        // Again after a wait: more may have been merged meanwhile.
+        if let Some(note) = catch_up(repo).await? {
+            on_line(&note);
+            caught_up = Some(note);
+        }
         if let Some(tag) = released_already(repo).await {
             return Ok(StepOutcome::nothing(format!(
                 "Already released — {tag} is the latest, and nothing has been committed \
                  since. `{command}` was not run: it would cut an empty version."
             )));
         }
-    }
-    if release {
-        if let Some(red) = red_since_release(repo).await {
-            return Err(StepFailure::from(format!(
-                "Not released: {red} `{command}` was not run, so no version is cut from \
-                 code that does not build. Fix it in a pull request whose checks pass, \
-                 then release again."
-            )));
+        match checks_verdict(repo, &command).await {
+            Verdict::Clear => break,
+            Verdict::Unread if !waited => break,
+            Verdict::Unread => {
+                return Err(StepFailure::from(format!(
+                    "Not released: GitHub stopped answering after the wait for the checks, \
+                     so nothing says they passed. `{command}` was not run. Check the \
+                     connection, then retry this step."
+                )));
+            }
+            Verdict::Held {
+                pr,
+                mut failure,
+                rerun,
+            } => {
+                // In a trusted run nobody is there to press the button.
+                if !trust().waits() {
+                    return Err(failure);
+                }
+                if let Err(why) =
+                    settle_checks(repo, &pr, rerun, &mut reruns, true, None, trust, on_line).await
+                {
+                    if !why.is_empty() {
+                        failure.message.push_str(&format!("\n\n{why}"));
+                    }
+                    return Err(failure);
+                }
+                waited = true;
+            }
         }
     }
 
@@ -201,15 +232,381 @@ pub(super) async fn run_script(
     })
 }
 
+/// The newest pull request a release would ship, its checks having failed.
+pub(super) struct RedChecks {
+    /// `#92`.
+    pub pr: String,
+    /// The sentence naming it and its failed checks.
+    pub reason: String,
+    pub failed: Vec<FailedCheck>,
+    /// The error in the code a check stopped on, from its log. Running it
+    /// again cannot pass then.
+    pub error: Option<String>,
+}
+
+/// The runs to start again, when that could change the result: none when the
+/// code is at fault, or when one of the checks is not an Actions run.
+pub(crate) fn rerunnable(failed: &[FailedCheck], error: Option<&str>) -> Vec<String> {
+    if error.is_some() {
+        return vec![];
+    }
+    actions_runs(failed)
+}
+
+/// The error in the code the first of `failed` to show one stopped on.
+pub(crate) async fn error_in_code(repo: &str, failed: &[FailedCheck]) -> Option<String> {
+    for check in failed {
+        let Some(job) = crate::services::checkhint::job_id(&check.url) else {
+            continue;
+        };
+        if let Ok(log) = git::job_log(repo, &job).await {
+            if let Some(error) = crate::services::checkhint::code_error(&log) {
+                return Some(error);
+            }
+        }
+    }
+    None
+}
+
+/// Waits for Actions runs to finish; `rerun` starts their failed checks again
+/// first, and then only a pass will do. With `wait`, any end will: the step
+/// runs again and reads the result itself, so red checks get their own fix.
+/// A run someone already restarted is waited for too.
+/// Arguments: `rerun` or `wait`, the pause before the first look, the one
+/// between looks, then the run ids.
+const WAIT_FOR_CHECKS: &str = r#"mode="$1"; first="$2"; pause="$3"; shift 3
+[ "$mode" = wait ] || for run in "$@"; do
+  gh run rerun "$run" --failed ||
+    [ "$(gh run view "$run" --json status -q .status)" != completed ] || exit 1
+done
+sleep "$first"
+for run in "$@"; do
+  misses=0
+  while :; do
+    state=$(gh run view "$run" --json status,conclusion -q '.status + " " + .conclusion' 2>/dev/null)
+    case "$state" in
+      "completed success") break ;;
+      completed*)
+        [ "$mode" = wait ] && break
+        echo "The checks ran again and did not pass (${state#completed })."
+        gh run view "$run" --json url -q .url
+        exit 1 ;;
+      "")
+        misses=$((misses + 1))
+        if [ "$misses" -ge 10 ]; then
+          echo "GitHub has not answered for several minutes. The checks carry on without GitAgent."
+          exit 1
+        fi ;;
+      *) misses=0 ;;
+    esac
+    sleep "$pause"
+  done
+done
+echo "The checks have finished.""#;
+
+/// A release stopped by failed checks: what to do about it, on a button.
+pub(super) fn release_refused(command: &str, red: &RedChecks) -> StepFailure {
+    let RedChecks {
+        pr, reason, error, ..
+    } = red;
+    let runs = rerunnable(&red.failed, red.error.as_deref());
+    let open = || open_checks(&format!("Open the failed checks of {pr} on GitHub"), pr);
+    let (advice, remedy) = match error {
+        Some(error) => (
+            format!(
+                "The code has an error, so running the checks again won\u{2019}t \
+                 help:\n\n  {error}\n\nFix it in a new pull request, merge it once its \
+                 checks pass, then release again."
+            ),
+            open(),
+        ),
+        None if !runs.is_empty() => {
+            let mut args = vec!["-c", WAIT_FOR_CHECKS, "sh", "rerun", "15", "30"];
+            args.extend(runs.iter().map(String::as_str));
+            let display = runs
+                .iter()
+                .map(|r| format!("gh run rerun {r} --failed && gh run watch {r} --exit-status"))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            (
+                "The logs show no error in the code, so it may be CI itself (no runner \
+                 available, a timeout, a flaky test). The button below runs only the failed \
+                 checks again, waits for them, and carries on with the release once they \
+                 pass."
+                    .to_string(),
+                Remedy {
+                    display,
+                    ..Remedy::new("Run the failed checks again, then release", "sh", &args)
+                },
+            )
+        }
+        None => (
+            "At least one of them does not run on GitHub Actions, so it can\u{2019}t be run \
+             again from here. Open it to see why it failed, then release again once it \
+             passes."
+                .to_string(),
+            open(),
+        ),
+    };
+    StepFailure {
+        message: format!(
+            "Not released: {reason} `{command}` was not run.\n\n{advice}{}",
+            links(&red.failed)
+        ),
+        remedies: vec![remedy],
+    }
+}
+
+/// A release stopped because checks have not finished: nothing says yet that
+/// what it would ship builds.
+pub(super) fn release_waits(
+    command: &str,
+    pr: &str,
+    since: Option<&str>,
+    unfinished: &[FailedCheck],
+) -> StepFailure {
+    let names: Vec<&str> = unfinished.iter().map(|c| c.name.as_str()).collect();
+    let since = since.map_or(String::new(), |t| format!(" since {t}"));
+    let runs = actions_runs(unfinished);
+    let (advice, remedy) = if runs.is_empty() {
+        (
+            "At least one of them does not run on GitHub Actions, so it can\u{2019}t be \
+             followed from here. Release again once they have passed.",
+            open_checks(&format!("Open the checks of {pr} on GitHub"), pr),
+        )
+    } else {
+        let mut args = vec!["-c", WAIT_FOR_CHECKS, "sh", "wait", "0", "30"];
+        args.extend(runs.iter().map(String::as_str));
+        let display = runs
+            .iter()
+            .map(|r| format!("gh run watch {r}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        (
+            "The button below waits for them, then carries on with the release if they \
+             passed.",
+            Remedy {
+                display,
+                ..Remedy::new("Wait for the checks, then release", "sh", &args)
+            },
+        )
+    };
+    StepFailure {
+        message: format!(
+            "Not released yet: the checks of {pr}, the newest pull request merged{since}, \
+             have not finished ({}). `{command}` was not run.\n\n{advice}{}",
+            names.join(", "),
+            links(unfinished)
+        ),
+        remedies: vec![remedy],
+    }
+}
+
+/// The Actions runs `checks` belong to, once each. Empty when one of them is
+/// not an Actions run: following the others would not settle it.
+fn actions_runs(checks: &[FailedCheck]) -> Vec<String> {
+    let runs: Option<std::collections::BTreeSet<String>> = checks
+        .iter()
+        .map(|c| crate::services::checkhint::run_id(&c.url))
+        .collect();
+    runs.unwrap_or_default().into_iter().collect()
+}
+
+fn open_checks(label: &str, pr: &str) -> Remedy {
+    let number = pr.trim_start_matches('#');
+    Remedy::completes(label, "gh", &["pr", "checks", number, "--web"])
+}
+
+/// Each check's page, as a list under the message.
+fn links(checks: &[FailedCheck]) -> String {
+    let lines: Vec<String> = checks
+        .iter()
+        .filter(|c| !c.url.is_empty())
+        .map(|c| format!("- {}: {}", c.name, c.url))
+        .collect();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", lines.join("\n"))
+    }
+}
+
+/// How long a trusted run waits for checks before leaving it to the person. A run
+/// with no runner free is cancelled by GitHub well before that.
+const WAIT_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// How many times one step under Trust all runs failed checks again. Past
+/// it they are not passing by luck, and each try costs CI minutes.
+const RERUN_LIMIT: usize = 2;
+
+/// In a trusted run, does what a person would about the checks of `pr` (`#92`)
+/// and returns once none is running: starts the failed ones of `rerun` again
+/// (Trust all only: anywhere else they are the person's),
+/// or with `None` only waits. How they ended is for the caller to read.
+///
+/// `Err` when it is the person's turn, with what was tried, if anything.
+/// `reruns` counts across calls, so a step can't go round forever. Without
+/// `wait` it only starts them, and returns while they run. With `head`, the
+/// commit being checked, it also returns as soon as another one is pushed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn settle_checks(
+    repo: &str,
+    pr: &str,
+    rerun: Option<Vec<String>>,
+    reruns: &mut usize,
+    wait: bool,
+    head: Option<&str>,
+    trust: &dyn Fn() -> Trust,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    match rerun {
+        None if !wait => {}
+        None => on_line(&format!("Waiting for the checks of {pr}, then going on.")),
+        // Nothing a re-run would change.
+        Some(runs) if runs.is_empty() || trust() != Trust::All => return Err(String::new()),
+        Some(_) if *reruns >= RERUN_LIMIT => {
+            return Err(format!(
+                "The failed checks were already run again {RERUN_LIMIT} times, so this \
+                 one is yours."
+            ));
+        }
+        Some(runs) => {
+            let gh = |args: Vec<String>| async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                git::run(repo, "gh", &args).await
+            };
+            match rerun_failed(&runs, gh).await {
+                Ok(true) => {
+                    *reruns += 1;
+                    on_line(&format!(
+                        "Running the failed checks of {pr} again \
+                         ({reruns} of {RERUN_LIMIT})."
+                    ));
+                }
+                Ok(false) => on_line(&format!(
+                    "The checks of {pr} are still going: waiting for them."
+                )),
+                Err(e) => return Err(format!("The failed checks could not be run again: {e}")),
+            }
+            if wait {
+                // GitHub takes a moment to show them as queued.
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        }
+    }
+    if !wait {
+        return Ok(());
+    }
+    let finished = wait_for_checks(
+        || async {
+            let (rollup, now) = read_checks(repo, pr).await?;
+            Some(match head {
+                Some(head) if head != now => Seen::Moved,
+                _ => Seen::Checks(rollup),
+            })
+        },
+        || trust().waits(),
+        crate::services::poll::Backoff::build(),
+        WAIT_LIMIT,
+        on_line,
+    )
+    .await;
+    if finished {
+        Ok(())
+    } else {
+        Err("The wait for the checks stopped before they finished.".into())
+    }
+}
+
+/// Starts the failed checks of `runs` again: whether any was started. `false`
+/// when every run is still going, which `gh` refuses to restart.
+pub(super) async fn rerun_failed<F>(
+    runs: &[String],
+    gh: impl Fn(Vec<String>) -> F,
+) -> Result<bool, String>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    let words = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let mut started = false;
+    for run in runs {
+        let Err(refused) = gh(words(&["run", "rerun", run, "--failed"])).await else {
+            started = true;
+            continue;
+        };
+        let status = gh(words(&[
+            "run", "view", run, "--json", "status", "-q", ".status",
+        ]))
+        .await;
+        if !status.is_ok_and(|s| s.trim() != "completed") {
+            return Err(refused);
+        }
+    }
+    Ok(started)
+}
+
+/// What the newest merged pull request's checks say about releasing now.
+enum Verdict {
+    /// Nothing against it.
+    Clear,
+    /// GitHub could not be asked.
+    Unread,
+    Held {
+        pr: String,
+        failure: StepFailure,
+        /// The runs whose failed checks may pass a second time, empty when
+        /// the code is at fault or they are not Actions runs. `None` when
+        /// nothing failed: the checks are only not finished.
+        rerun: Option<Vec<String>>,
+    },
+}
+
 /// Why a release must not be cut now, if it must not: the newest pull request
-/// merged since the last tag failed its checks.
+/// merged since the last tag failed its checks, or they have not finished.
 ///
 /// The apps' CI runs on pull requests, not on main, so main's own commits
 /// carry no result: the newest pull request's run is the latest word on
 /// whether main builds — an older red one a later green one fixed is not.
 /// Only GitHub is read; anywhere else, and when GitHub can't be asked, the
 /// release goes ahead as before.
-pub(super) async fn red_since_release(repo: &str) -> Option<String> {
+async fn checks_verdict(repo: &str, command: &str) -> Verdict {
+    let Some((newest, since)) = newest_merged(repo).await else {
+        return Verdict::Clear;
+    };
+    let Some((rollup, _)) = read_checks(repo, &newest).await else {
+        return Verdict::Unread;
+    };
+    let rollup = &rollup;
+    if crate::services::probe::rollup(rollup) == crate::services::probe::Checks::Pending {
+        let unfinished = crate::services::probe::unfinished_checks(rollup);
+        let failure = release_waits(command, &newest, since.as_deref(), &unfinished);
+        return Verdict::Held {
+            pr: newest,
+            failure,
+            rerun: None,
+        };
+    }
+    let Some(reason) = red_reason(&newest, since.as_deref(), rollup) else {
+        return Verdict::Clear;
+    };
+    let failed = crate::services::probe::failed_checks(rollup);
+    let error = error_in_code(repo, &failed).await;
+    let red = RedChecks {
+        pr: newest,
+        reason,
+        failed,
+        error,
+    };
+    Verdict::Held {
+        failure: release_refused(command, &red),
+        rerun: Some(rerunnable(&red.failed, red.error.as_deref())),
+        pr: red.pr,
+    }
+}
+
+/// The newest pull request merged since the last tag, and that tag. `None`
+/// when there is none, or the repository is not on GitHub.
+async fn newest_merged(repo: &str) -> Option<(String, Option<String>)> {
     let url = git::remote_url(repo).await?;
     if forge::detect(&url) != Forge::GitHub {
         return None;
@@ -232,24 +629,105 @@ pub(super) async fn red_since_release(repo: &str) -> Option<String> {
     let newest = crate::services::release::pr_numbers(&subjects)
         .into_iter()
         .next()?;
+    Some((newest, since))
+}
+
+/// The checks of pull request `pr` (`#92`) and the commit they are for, or
+/// `None` when GitHub can't be asked.
+async fn read_checks(repo: &str, pr: &str) -> Option<(serde_json::Value, String)> {
+    let number = pr.trim_start_matches('#');
     let json = git::run(
         repo,
         "gh",
         &[
             "pr",
             "view",
-            newest.trim_start_matches('#'),
+            number,
             "--json",
-            "statusCheckRollup",
+            "statusCheckRollup,headRefOid",
         ],
     )
     .await
     .ok()?;
-    let value: serde_json::Value = serde_json::from_str(&json).ok()?;
-    red_reason(&newest, since.as_deref(), &value["statusCheckRollup"])
+    let mut value: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let head = value["headRefOid"].as_str().unwrap_or_default().to_string();
+    Some((value["statusCheckRollup"].take(), head))
 }
 
-/// What `red_since_release` says about one pull request's checks: something
+/// What one look during the wait found.
+pub(super) enum Seen {
+    Checks(serde_json::Value),
+    /// The pull request is on another commit than the one waited for.
+    Moved,
+}
+
+/// Looks at a pull request's checks until none is running: whether that
+/// happened. `false` when the run stopped being trusted meanwhile, `limit` passed
+/// or GitHub stopped answering — the person decides then. How the checks
+/// ended is for the caller to read.
+pub(super) async fn wait_for_checks<F>(
+    mut look: impl FnMut() -> F,
+    trusted: impl Fn() -> bool,
+    mut backoff: crate::services::poll::Backoff,
+    limit: Duration,
+    on_line: &mut dyn FnMut(&str),
+) -> bool
+where
+    F: std::future::Future<Output = Option<Seen>>,
+{
+    let started = Instant::now();
+    let mut said = Instant::now();
+    let mut names = String::new();
+    let mut misses = 0;
+    loop {
+        if !trusted() {
+            on_line("This run is no longer trusted, so it no longer waits by itself.");
+            return false;
+        }
+        match look().await {
+            Some(Seen::Moved) => {
+                on_line("New commits were pushed to the pull request.");
+                return true;
+            }
+            Some(Seen::Checks(rollup)) => {
+                misses = 0;
+                // Not the overall verdict, which is red as soon as one is:
+                // a run can only be started again once it is over.
+                let unfinished = crate::services::probe::unfinished_checks(&rollup);
+                if unfinished.is_empty() {
+                    on_line("The checks have finished.");
+                    return true;
+                }
+                let now = unfinished
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // Also now and then with nothing new: a client following
+                // the run over MCP reads silence as a hang.
+                if now != names || said.elapsed() > Duration::from_secs(5 * 60) {
+                    on_line(&format!("Not finished: {now}"));
+                    names = now;
+                    said = Instant::now();
+                }
+            }
+            None => {
+                misses += 1;
+                if misses >= 10 {
+                    on_line("GitHub has not answered for several minutes.");
+                    return false;
+                }
+            }
+        }
+        if started.elapsed() >= limit {
+            on_line("The checks have been going for too long, so this stopped waiting.");
+            return false;
+        }
+        backoff.sleep().await;
+    }
+}
+
+/// What `checks_verdict` says about one pull request's checks: something
 /// only when they failed.
 pub(super) fn red_reason(
     pr: &str,

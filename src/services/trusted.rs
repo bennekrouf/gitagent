@@ -14,6 +14,36 @@ use super::flowdef::FlowBook;
 use super::graph::{Graph, NodeSpec, NodeStatus, RunState, Step};
 use super::probe::{Need, RepoStatus, Wants};
 
+/// Who answers for a run at this moment. A step that can take hours, such as
+/// one waiting for checks, asks as it goes: either kind of trust can be turned
+/// off in the window meanwhile.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Trust {
+    /// A person, who is told rather than waited for.
+    Person,
+    /// A trusted run: waits for checks, and leaves failed ones to the person.
+    Run,
+    /// Trust all: also has failed checks run again.
+    All,
+}
+
+impl Trust {
+    /// `run` is whether this run is a trusted one that has not been held.
+    pub fn now(run: bool) -> Self {
+        if super::store::trust_all() {
+            Trust::All
+        } else if run {
+            Trust::Run
+        } else {
+            Trust::Person
+        }
+    }
+
+    pub fn waits(self) -> bool {
+        self != Trust::Person
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Verdict {
     /// Click it, the same way a person would.
@@ -159,21 +189,24 @@ pub fn may_continue(state: &RunState, graph: &Graph) -> bool {
 /// approved as drafted, the release script and other gated commands run, and
 /// a merge goes ahead whatever the analysis thought and with no CI at all.
 ///
-/// The one hold left is CI that has failed. Merging a red pull request is how
-/// a broken base branch gets released a step later, by the same run, with
-/// nobody having looked. Checks still running are not a hold: the CI step
-/// does not wait for them, and the merge goes ahead. Where the base branch
-/// requires them, GitHub refuses the merge and the step offers auto-merge;
-/// where it does not, a check that fails later is handled then.
+/// The one hold left is CI that did not pass. The CI step has already waited
+/// for the checks and run failed ones again where that could help
+/// (`review::settle_checks_first`), so what is still red or still running
+/// here is the person's: merging it is how a broken base branch gets released
+/// a step later, by the same run, with nobody having looked.
 pub fn decide_trusting_all(node: &NodeSpec, state: &RunState) -> Verdict {
-    match node.step {
-        Step::Merge if state.artifact("checks_state") == "failing" => Verdict::Hold(
-            "CI is failing on this pull request. Trust all merges everything else, but not \
-             a red pull request: the release after it would ship the breakage."
-                .into(),
-        ),
-        _ => Verdict::Approve,
-    }
+    let what = match (node.step, state.artifact("checks_state")) {
+        (Step::Merge, "failing") => "CI is failing on this pull request.",
+        (Step::Merge, "pending") => "CI has not finished on this pull request.",
+        _ => return Verdict::Approve,
+    };
+    let tried = state.artifact("checks_tried");
+    let gap = if tried.is_empty() { "" } else { " " };
+    Verdict::Hold(format!(
+        "{what} {tried}{gap}Trust all merges everything else, but not a pull request whose \
+         checks have not passed: the release after it would ship the breakage. Reject this and \
+         start the flow again once they pass, or approve to merge anyway."
+    ))
 }
 
 /// `decide` or `decide_trusting_all`, whichever applies right now. Read at
@@ -314,16 +347,32 @@ fn merge(state: &RunState) -> Verdict {
         ));
     }
 
+    // A clean analysis is what a trusted run merges on, so it has to be of
+    // these commits.
+    if state.artifact("commits_unread") == "true" {
+        return Verdict::Hold(
+            "Commits were pushed to this pull request after the analysis read it. A trusted \
+             run will not merge what nothing analysed \u{2014} read them and merge it \
+             yourself, or reject this and start the flow again."
+                .into(),
+        );
+    }
+
     match checks {
         "passing" => Verdict::Approve,
         "failing" => Verdict::Hold(
             "CI is failing on this pull request, so a trusted run will not merge it.".into(),
         ),
-        "pending" => Verdict::Hold(
-            "CI is still running, so nothing yet says this is safe to merge. Approve it \
-             yourself once the checks are in."
-                .into(),
-        ),
+        // The CI step waits for them in a trusted run, so this is one that
+        // gave up, or a run trusted only after that step.
+        "pending" => {
+            let tried = state.artifact("checks_tried");
+            let gap = if tried.is_empty() { "" } else { " " };
+            Verdict::Hold(format!(
+                "CI is still running, so nothing yet says this is safe to merge. {tried}{gap}\
+                 Approve it yourself once the checks are in."
+            ))
+        }
         "none" => Verdict::Hold(
             "No CI checks ran on this pull request — 0 of 0 is not a pass. A trusted run \
              has nothing but the model's reading to go on, so it will not merge this on \

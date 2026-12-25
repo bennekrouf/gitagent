@@ -24,6 +24,7 @@ use super::graph::{NodeSpec, ProposalItem, Remedy, RunState, Step};
 use super::llm::{self, complete_json, Asker, LlmConfig};
 use super::remote;
 use super::testsuite;
+use super::trusted::Trust;
 mod commit;
 pub use commit::*;
 mod publish;
@@ -444,6 +445,7 @@ pub async fn execute(
     repo: &str,
     cfg: &LlmConfig,
     state: &RunState,
+    trust: &dyn Fn() -> Trust,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<StepOutcome, StepFailure> {
     super::env::refresh_for_step().await;
@@ -486,7 +488,7 @@ pub async fn execute(
         | Step::SecondOpinion
         | Step::Lenses
         | Step::Merge
-        | Step::Sync => super::review::execute(node.step, repo, cfg, state, asker).await,
+        | Step::Sync => super::review::execute(node, repo, cfg, state, trust, asker).await,
         // Only these two shell out to a process that can run long enough for
         // live output to matter — everything else above finishes fast enough
         // that a final log is all "streaming" would ever show anyway.
@@ -494,7 +496,7 @@ pub async fn execute(
         Step::WriteNotes => super::notes::write(repo, state.artifact("release_notes")).await,
         Step::WatchRelease => super::published::watch(repo, asker.on_line).await,
         Step::RunTests => run_tests(node, repo, asker.on_line).await,
-        Step::RunScript => run_script(node, repo, asker.on_line).await,
+        Step::RunScript => run_script(node, repo, trust, asker.on_line).await,
         Step::RunRemote => run_remote(node, asker.on_line).await,
     }
 }

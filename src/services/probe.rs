@@ -19,7 +19,7 @@ use super::store;
 mod prs;
 pub use prs::ISSUES_READ;
 use prs::*;
-pub(crate) use prs::{failed_checks, rollup};
+pub(crate) use prs::{failed_checks, rollup, unfinished_checks};
 mod status;
 pub use status::*;
 
@@ -159,7 +159,7 @@ pub struct IssueBrief {
     pub url: String,
 }
 
-/// One check that did not pass.
+/// One check that did not pass, or has not yet.
 #[derive(Clone, PartialEq, Debug)]
 pub struct FailedCheck {
     pub name: String,
@@ -580,11 +580,14 @@ const PR_FIELDS: &str =
     "number,title,url,state,statusCheckRollup,changedFiles,additions,deletions,baseRefName,headRefName";
 
 /// One rollup entry is still going. Check runs say so in `status`; the older
-/// commit statuses put `PENDING` in `state`, which `has_failed` reads.
-fn is_pending(check: &serde_json::Value) -> bool {
+/// commit statuses, which deploy previews and outside CI use, in `state`.
+pub(crate) fn is_pending(check: &serde_json::Value) -> bool {
     matches!(
         check["status"].as_str().unwrap_or(""),
-        "IN_PROGRESS" | "QUEUED" | "PENDING"
+        "IN_PROGRESS" | "QUEUED" | "PENDING" | "WAITING" | "REQUESTED"
+    ) || matches!(
+        check["state"].as_str().unwrap_or(""),
+        "PENDING" | "EXPECTED"
     )
 }
 
@@ -630,6 +633,16 @@ mod failed_check_tests {
         );
         // The same reading as the overall verdict: red, even with one running.
         assert_eq!(super::rollup(&rollup), Checks::Failing);
+    }
+
+    #[test]
+    fn an_outside_check_still_going_is_not_a_failed_one() {
+        let going = serde_json::json!([
+            { "context": "Vercel", "state": "PENDING", "targetUrl": "https://x/1" },
+        ]);
+        assert_eq!(super::rollup(&going), Checks::Pending);
+        assert!(failed_checks(&going).is_empty());
+        assert_eq!(unfinished_checks(&going)[0].name, "Vercel");
     }
 
     #[test]

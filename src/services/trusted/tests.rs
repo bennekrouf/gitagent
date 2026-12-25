@@ -624,15 +624,43 @@ fn trust_all_merges_whatever_the_analysis_thought_and_without_ci() {
 }
 
 #[test]
-fn trust_all_stops_only_at_a_merge_whose_ci_failed() {
+fn trust_all_stops_only_at_a_merge_whose_ci_did_not_pass() {
     let red = state("looks_safe", "0", "failing");
     assert!(decide_trusting_all(&node(Step::Merge), &red)
         .reason()
         .is_some_and(|why| why.contains("failing")));
-    // Checks still running do not hold it: nothing waits for them.
+    // What was tried first is said where it stopped.
+    let mut tried = red.clone();
+    tried
+        .artifacts
+        .insert("checks_tried".into(), "Ran them again 2 times.".into());
+    assert!(decide_trusting_all(&node(Step::Merge), &tried)
+        .reason()
+        .is_some_and(|why| why.contains("2 times")));
+    // Still running here means the CI step gave up waiting for them.
     let pending = state("looks_safe", "0", "pending");
+    assert!(decide_trusting_all(&node(Step::Merge), &pending)
+        .reason()
+        .is_some_and(|why| why.contains("not finished")));
+}
+
+#[test]
+fn a_trusted_run_does_not_merge_commits_nothing_analysed() {
+    let mut s = state("looks_safe", "0", "passing");
+    assert_eq!(decide(&node(Step::Merge), &s), Verdict::Approve);
+    s.artifacts.insert("commits_unread".into(), "true".into());
+    assert!(decide(&node(Step::Merge), &s)
+        .reason()
+        .is_some_and(|why| why.contains("after the analysis")));
+    // Trust all merges whatever the analysis said, or did not.
     assert_eq!(
-        decide_trusting_all(&node(Step::Merge), &pending),
+        decide_trusting_all(&node(Step::Merge), &s),
         Verdict::Approve
     );
+}
+
+#[test]
+fn a_trusted_run_waits_and_a_person_is_not_made_to() {
+    assert!(Trust::Run.waits() && Trust::All.waits());
+    assert!(!Trust::Person.waits());
 }
