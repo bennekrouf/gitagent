@@ -832,7 +832,54 @@ fn red(urls: &[&str], error: Option<&str>) -> checks::RedChecks {
             })
             .collect(),
         error: error.map(str::to_string),
+        no_runner: false,
     }
+}
+
+#[test]
+fn a_release_held_for_want_of_a_runner_says_so_and_does_not_blame_the_code() {
+    let mut red = red(&["https://github.com/o/r/actions/runs/7/job/1"], None);
+    red.no_runner = true;
+    red.reason = checks::never_ran("#92", Some("v0.1.78"), &red.failed);
+    let failure = checks::release_refused("./scripts/release.sh", &red);
+    let said = &failure.message;
+    assert!(
+        said.starts_with("Not released: some checks of #92") && said.contains("since v0.1.78"),
+        "{said}"
+    );
+    assert!(said.contains("no runner free for them (test)"), "{said}");
+    assert!(
+        !said.contains("failed its checks") && !said.contains("may be CI"),
+        "{said}"
+    );
+    assert!(failure.remedies[0].retry_after);
+}
+
+#[test]
+fn tries_for_want_of_a_runner_are_spread_out_and_counted_apart() {
+    let mut reruns = checks::Reruns::default();
+    let mut pauses = vec![];
+    while let Ok(pause) = reruns.pause(true) {
+        pauses.push(pause.as_secs() / 60);
+        reruns.no_runner += 1;
+        assert!(pauses.len() < 50, "it must end");
+    }
+    assert_eq!(pauses, [0, 10, 20, 30, 30, 30]);
+    assert!(reruns.pause(true).unwrap_err().contains("no runner"));
+
+    // A real failure afterwards still gets its own two tries, at once.
+    for _ in 0..2 {
+        assert_eq!(reruns.pause(false), Ok(std::time::Duration::ZERO));
+        reruns.failed += 1;
+    }
+    assert!(reruns.pause(false).unwrap_err().contains("2 times"));
+}
+
+#[tokio::test]
+async fn the_pause_between_tries_ends_when_trust_all_is_turned_off() {
+    let long = std::time::Duration::from_secs(3600);
+    assert!(!checks::sleep_trusted(long, &|| Trust::Run, &mut |_| {}).await);
+    assert!(checks::sleep_trusted(std::time::Duration::ZERO, &|| Trust::All, &mut |_| {}).await);
 }
 
 #[test]
@@ -1297,12 +1344,15 @@ fn an_open_pull_request_into_another_branch_is_not_adopted() {
 async fn only_trust_all_runs_failed_checks_again() {
     // Handed back before anything is asked of GitHub: the folder is not one.
     for trust in [Trust::Run, Trust::Person] {
-        let mut reruns = 0;
+        let mut reruns = checks::Reruns::default();
         let mut said = vec![];
         let handed_back = checks::settle_checks(
             "/nowhere",
             "#92",
-            Some(vec!["7".into()]),
+            Some(checks::Again {
+                runs: vec!["7".into()],
+                no_runner: true,
+            }),
             &mut reruns,
             false,
             None,
@@ -1311,6 +1361,6 @@ async fn only_trust_all_runs_failed_checks_again() {
         )
         .await;
         assert_eq!(handed_back, Err(String::new()), "{trust:?}");
-        assert!(reruns == 0 && said.is_empty());
+        assert!(reruns == checks::Reruns::default() && said.is_empty());
     }
 }

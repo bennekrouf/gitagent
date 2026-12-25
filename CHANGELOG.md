@@ -17,6 +17,20 @@ build or packaging work say so rather than being hidden: the version numbers a
 user sees in the update prompt should all be accounted for. 0.1.5 and 0.1.6
 were never released.
 
+## [Unreleased]
+
+### Changed
+
+- When GitHub had no runner free for a check, GitAgent now says so, on the pull
+  request's card and wherever a merge or a release stops for it, instead of
+  guessing between a shortage, a timeout and a flaky test. With **Trust all**
+  on, these checks are tried up to six times with growing pauses, over about
+  four hours, and don't use up the two tries kept for checks that really failed.
+- A release build that GitHub had no runner free for is tried again the same way
+  with **Trust all** on, until the version is published. It used to stop at the
+  first try and wait for you to press **Re-run the failed jobs**. A build that
+  failed for any other reason still stops at once.
+
 ## [0.1.213] - 2026-12-25
 
 ### Changed

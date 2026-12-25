@@ -278,6 +278,13 @@ pub fn PrCard(props: PrCardProps) -> Element {
                         }
                     }
                 },
+                Some(Hint::NoRunner) => rsx! {
+                    div { class: "pr-hint",
+                        span { class: "pr-hint-text",
+                            "The failed checks never ran: GitHub had no runner free for them. This says nothing about the code."
+                        }
+                    }
+                },
                 _ => rsx! {},
             }
             match update.read().clone() {

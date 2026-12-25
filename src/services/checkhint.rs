@@ -23,6 +23,8 @@ pub enum Hint {
     Behind { base: String, count: usize },
     /// The first real error in the failed check's log.
     Error(String),
+    /// The failed checks never ran: GitHub had no runner free for them.
+    NoRunner,
     /// Nothing better to say than the red crosses already do.
     Nothing,
 }
@@ -58,6 +60,10 @@ pub async fn why_failed(repo: &str, pr: &PrBrief) -> Hint {
 }
 
 async fn work_out(repo: &str, pr: &PrBrief) -> Hint {
+    // Before the base's newer commits: they would not have found a runner either.
+    if no_runner(repo, pr.failed.iter().map(|c| c.url.as_str())).await {
+        return Hint::NoRunner;
+    }
     if !pr.base.is_empty() && !pr.head.is_empty() {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -87,6 +93,33 @@ async fn work_out(repo: &str, pr: &PrBrief) -> Hint {
         }
     }
     Hint::Nothing
+}
+
+/// Whether every one of these failed checks (by link) never ran, because
+/// GitHub found no runner for it. `false` when any did run, or can't be read:
+/// a real failure must not pass for a shortage.
+pub(crate) async fn no_runner(repo: &str, urls: impl Iterator<Item = &str>) -> bool {
+    let mut any = false;
+    for url in urls {
+        let Some(job) = job_id(url) else {
+            return false;
+        };
+        // An Actions job is a check run of the same id. Its log is empty when
+        // it never started: the reason is only in the annotations.
+        let path = format!("repos/{{owner}}/{{repo}}/check-runs/{job}/annotations");
+        let said = git::run(repo, "gh", &["api", &path, "--jq", ".[].message"]).await;
+        if !said.is_ok_and(|messages| never_acquired(&messages)) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// GitHub's words for a job it gave up finding a runner for. A job cancelled
+/// while queued also has no runner and no steps, so only the words tell.
+fn never_acquired(messages: &str) -> bool {
+    messages.contains("was not acquired by Runner")
 }
 
 /// `…/actions/runs/<run>/job/<job>` → `<job>`.
@@ -244,6 +277,29 @@ mod tests {
             first_error(log).unwrap(),
             "thread 'x' panicked at src/a.rs:3:5:"
         );
+    }
+
+    #[test]
+    fn a_job_no_runner_took_is_told_from_one_that_was_cancelled() {
+        // gitagent#265, macos-latest.
+        assert!(never_acquired(
+            "The job was not acquired by Runner of type hosted even after multiple attempts\n\
+             Due to capacity constraints, jobs targeting macOS arm64 runners may experience \
+             longer queue times."
+        ));
+        // The notice alone also comes with jobs that ran, late.
+        assert!(!never_acquired(
+            "Due to capacity constraints, jobs targeting macOS arm64 runners may experience \
+             longer queue times."
+        ));
+        assert!(!never_acquired("The run was canceled by @someone."));
+        assert!(!never_acquired(""));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_cannot_be_read_is_not_called_a_shortage() {
+        assert!(!no_runner("/nowhere", std::iter::empty()).await);
+        assert!(!no_runner("/nowhere", ["https://ci.example.com/6"].into_iter()).await);
     }
 
     #[test]

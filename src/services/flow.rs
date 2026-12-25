@@ -494,7 +494,7 @@ pub async fn execute(
         // that a final log is all "streaming" would ever show anyway.
         Step::DraftNotes => super::notes::draft(repo, cfg, asker).await,
         Step::WriteNotes => super::notes::write(repo, state.artifact("release_notes")).await,
-        Step::WatchRelease => super::published::watch(repo, asker.on_line).await,
+        Step::WatchRelease => super::published::watch(repo, trust, asker.on_line).await,
         Step::RunTests => run_tests(node, repo, asker.on_line).await,
         Step::RunScript => run_script(node, repo, trust, asker.on_line).await,
         Step::RunRemote => run_remote(node, asker.on_line).await,

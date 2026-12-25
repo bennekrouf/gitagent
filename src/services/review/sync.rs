@@ -255,6 +255,8 @@ pub(super) struct Hold {
     /// or lint error, a failed test), from its log. Running it again cannot
     /// pass, so no rerun is offered then.
     pub error: Option<String>,
+    /// None of the failed checks ran: GitHub had no runner free for them.
+    pub no_runner: bool,
 }
 
 impl Hold {
@@ -304,11 +306,15 @@ impl Hold {
                 error = crate::services::checkhint::code_error(&log);
             }
         }
+        let no_runner = error.is_none()
+            && crate::services::checkhint::no_runner(repo, failed.iter().map(|c| c.link.as_str()))
+                .await;
         Hold {
             auto_merge,
             admin,
             failed,
             error,
+            no_runner,
         }
     }
 }
@@ -401,6 +407,21 @@ fn failed_checks_guide(number: &str, message: &str, hold: &Hold) -> StepFailure 
              Fix it in a commit on #{number}\u{2019}s branch (asking Claude to fix it works), \
              push, then run Review \u{2192} Merge again. Nothing has been merged or \
              changed.{admin_line}\n\n{}\n\n{message}",
+            links.join("\n"),
+        ),
+        None if hold.no_runner => format!(
+            "#{number} can\u{2019}t merge: {} never ran, because GitHub had no runner free \
+             ({}). That says nothing about the code, and no other required check failed. \
+             Nothing has been merged or changed.\n\n\
+             Run the failed checks again (below): it reruns only those and returns at once; \
+             nothing here waits. Merge again once they are green. If there is still no \
+             runner, try again later.{admin_line}\n\n{}\n\n{message}",
+            if names.len() == 1 {
+                "a required check".to_string()
+            } else {
+                format!("{} required checks", names.len())
+            },
+            names.join(", "),
             links.join("\n"),
         ),
         None => format!(

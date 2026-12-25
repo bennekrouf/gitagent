@@ -636,6 +636,7 @@ fn checks_that_already_failed_offer_a_rerun_not_a_wait() {
         admin: true,
         failed,
         error: None,
+        no_runner: false,
     };
     let failure = policy_guide(
         "67",
@@ -670,6 +671,27 @@ fn checks_that_already_failed_offer_a_rerun_not_a_wait() {
     let admin = &failure.remedies[1];
     assert_eq!(admin.args[0..4], ["pr", "merge", "67", "--admin"]);
     assert!(!admin.retry_after);
+}
+
+#[test]
+fn a_merge_held_for_want_of_a_runner_says_so() {
+    let hold = Hold {
+        failed: failed_checks(
+            r#"[{"bucket":"cancel","link":"https://github.com/o/r/actions/runs/7/job/1","name":"test (macos-latest)"}]"#,
+        ),
+        no_runner: true,
+        ..Default::default()
+    };
+    let failure = policy_guide("265", "policy", &hold);
+    let said = &failure.message;
+    assert!(
+        said.contains("a required check never ran") && said.contains("test (macos-latest)"),
+        "{said}"
+    );
+    assert!(!said.contains("looks like CI itself"), "{said}");
+    assert!(failure.remedies[0]
+        .label
+        .starts_with("Run the failed checks again"));
 }
 
 #[test]
@@ -1305,7 +1327,7 @@ async fn settled(
     let outcome = pr::settle_checks_first(
         // The second go, the one that waits.
         Some(pr::Earlier {
-            reruns: 0,
+            reruns: crate::services::flow::Reruns::default(),
             head: "abc".into(),
             rounds: 0,
         }),
@@ -1323,7 +1345,7 @@ async fn settled(
             }
         },
         || trusted,
-        &mut async |what: pr::Settle, _: &mut usize, wait: bool| {
+        &mut async |what: pr::Settle, _: &mut crate::services::flow::Reruns, wait: bool| {
             assert!(wait);
             asked.push(match what {
                 pr::Settle::Rerun(_) => "rerun",
@@ -1432,9 +1454,10 @@ async fn the_first_look_starts_a_rerun_and_stands_aside() {
             None,
             || async { Ok(looked(state, "abc")) },
             || true,
-            &mut async |_: pr::Settle, reruns: &mut usize, wait: bool| {
+            &mut async |_: pr::Settle, reruns: &mut crate::services::flow::Reruns, wait: bool| {
                 assert!(!wait, "the analysis has not run yet");
-                *reruns += 1;
+                reruns.failed += 1;
+                reruns.no_runner += 1;
                 Ok(())
             },
         )
@@ -1442,7 +1465,9 @@ async fn the_first_look_starts_a_rerun_and_stands_aside() {
         .unwrap();
         let has = |k: &str, v: &str| outcome.artifacts.contains(&(k.into(), v.into()));
         assert!(has(LATER, ""), "{state}");
-        assert!(has("checks_reruns", "1") && has("checks_head", "abc"));
+        assert!(
+            has("checks_reruns", "1") && has("checks_no_runner", "1") && has("checks_head", "abc")
+        );
         assert!(
             !outcome.artifacts.iter().any(|(k, _)| k == "checks_state"),
             "nothing is decided yet"
@@ -1455,7 +1480,9 @@ async fn the_first_look_starts_a_rerun_and_stands_aside() {
             None,
             || async { Ok(looked(state, "abc")) },
             || true,
-            &mut async |_: pr::Settle, _: &mut usize, _: bool| answer.clone(),
+            &mut async |_: pr::Settle, _: &mut crate::services::flow::Reruns, _: bool| {
+                answer.clone()
+            },
         )
         .await
         .unwrap();
@@ -1470,13 +1497,16 @@ async fn commits_pushed_during_the_wait_are_analysed_again() {
         let mut waits = vec![];
         let outcome = pr::settle_checks_first(
             Some(pr::Earlier {
-                reruns: 2,
+                reruns: crate::services::flow::Reruns {
+                    failed: 2,
+                    no_runner: 3,
+                },
                 head: "abc".into(),
                 rounds,
             }),
             || async { Ok(looked(state, head)) },
             || trusted,
-            &mut async |_: pr::Settle, reruns: &mut usize, wait: bool| {
+            &mut async |_: pr::Settle, reruns: &mut crate::services::flow::Reruns, wait: bool| {
                 waits.push((*reruns, wait));
                 Err(String::new())
             },
@@ -1495,7 +1525,12 @@ async fn commits_pushed_during_the_wait_are_analysed_again() {
         assert!(has(&outcome, LATER, "") && has(&outcome, REVIEW_AGAIN, ""));
         assert!(has(&outcome, "checks_head", "def") && has(&outcome, "review_rounds", "1"));
         // Re-runs are counted afresh, and nothing is waited for yet.
-        assert!(waits.iter().all(|w| *w == (0, false)), "{waits:?}");
+        assert!(
+            waits
+                .iter()
+                .all(|w| *w == (crate::services::flow::Reruns::default(), false)),
+            "{waits:?}"
+        );
     }
 
     // The same commit goes on.

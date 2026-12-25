@@ -93,7 +93,9 @@ other clients. You can still help from the repository itself and this skill.
   repository until turned off: it approves release notes, release scripts and
   merges too. A merge or a release first waits for its checks, up to two
   hours, and runs failed ones again, twice at most, unless the code is at
-  fault; it stops only if they still have not passed. With it on, **All** in the
+  fault; checks that never ran because GitHub had no runner free are tried up
+  to six times over about four hours instead. It stops only if they still
+  have not passed. With it on, **All** in the
   sidebar takes every repository as far as it can go without asking.
 - **Branches panel**: every branch with its state. Open a pull request for it,
   **Review & merge** one that has a pull request, delete merged branches, and

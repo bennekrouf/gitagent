@@ -117,7 +117,8 @@ merge is held when checks fail or the analysis flags a likely regression; that h
 
 In a trusted run or with Trust all on, **CI status** waits for the checks, up
 to two hours. With Trust all on it also runs failed ones again, twice at most,
-when the logs show no error in the code. While they run, the step goes back to
+when the logs show no error in the code, or up to six times over about four
+hours when GitHub had no runner free. While they run, the step goes back to
 waiting and the diff is analysed first. If the checks still have not passed,
 the merge stops and says what was tried. Commits pushed meanwhile are analysed too, up to three times; after
 that the step says **new commits not analysed**: a trusted run stops at the
@@ -147,13 +148,20 @@ The local copy hadn't pulled the merge yet. From 0.1.72 GitAgent pulls first,
 and offers to if it can't do so safely.
 
 **"Not released": the newest merged pull request failed its checks.**
-The release script was not run. When the logs show no error in the code (no
-runner was free, a timeout, a flaky test), **Run the failed checks again, then
+The release script was not run. When the logs show no error in the code (a
+runner that stopped, a timeout, a flaky test), **Run the failed checks again, then
 release** runs only those, waits for them, which can take as long as CI does,
 and goes on with the release once they pass. When the code is at fault, the
 message shows the error: fix it in a new pull request, then release again.
 With Trust all on, the step runs the failed checks again by itself, twice at
 most, and stops here at once only when a re-run can't help.
+
+**"Never ran, because GitHub had no runner free".**
+GitHub gave up finding a machine for the check (its words: "The job was not
+acquired by Runner"), most often for macOS. It says nothing about the code.
+The same button runs it again. With Trust all on, GitAgent does so by itself,
+up to six times with growing pauses, over about four hours, and these don't
+count towards the two tries for checks that really failed.
 
 **"Not released yet": the newest merged pull request's checks have not
 finished.** The release script was not run. **Wait for the checks, then release**
@@ -166,6 +174,13 @@ trusted meanwhile.
 Nothing reached the remote. GitAgent offers one button that undoes the local
 release commit and tag, pulls and releases again (0.1.72). Retrying the push
 alone can't succeed.
+
+**"Release … did not finish": GitHub had no runner free for a job.**
+The version is tagged, but its build is incomplete, so it is not out yet. Nothing
+is wrong with the code, and the tag must not be made again: **Re-run the failed
+jobs** finishes the same version. With Trust all on, GitAgent does so by itself,
+up to six times with growing pauses, over about four hours. A build that failed
+for any other reason stops at once.
 
 ## The model
 

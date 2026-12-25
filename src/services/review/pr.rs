@@ -299,7 +299,10 @@ pub(super) async fn pr_status(
 
     // Set by this step's first go, when it stood aside for the analysis.
     let earlier = (!state.artifact(LATER).is_empty()).then(|| Earlier {
-        reruns: state.artifact("checks_reruns").parse().unwrap_or(0),
+        reruns: flow::Reruns {
+            failed: state.artifact("checks_reruns").parse().unwrap_or(0),
+            no_runner: state.artifact("checks_no_runner").parse().unwrap_or(0),
+        },
         head: state.artifact("checks_head").to_string(),
         rounds: state.artifact("review_rounds").parse().unwrap_or(0),
     });
@@ -308,7 +311,7 @@ pub(super) async fn pr_status(
         earlier,
         || github_status(repo, state),
         || trust().waits(),
-        &mut async |what: Settle, reruns: &mut usize, wait: bool| {
+        &mut async |what: Settle, reruns: &mut flow::Reruns, wait: bool| {
             if let Settle::Appear = what {
                 // Only GitHub Actions is known to be on its way; a repository
                 // without it may simply have no checks.
@@ -327,7 +330,12 @@ pub(super) async fn pr_status(
                 Settle::Wait | Settle::Appear => None,
                 Settle::Rerun(failed) => {
                     let error = flow::error_in_code(repo, &failed).await;
-                    Some(flow::rerunnable(&failed, error.as_deref()))
+                    let urls = failed.iter().map(|c| c.url.as_str());
+                    Some(flow::Again {
+                        runs: flow::rerunnable(&failed, error.as_deref()),
+                        no_runner: error.is_none()
+                            && crate::services::checkhint::no_runner(repo, urls).await,
+                    })
                 }
             };
             let pr = format!("#{}", state.artifact("pr_number"));
@@ -363,7 +371,7 @@ pub(super) struct Look {
 
 /// What the step's last go left for this one.
 pub(super) struct Earlier {
-    pub reruns: usize,
+    pub reruns: flow::Reruns,
     pub head: String,
     /// How many times new commits had the change analysed again.
     pub rounds: usize,
@@ -388,12 +396,14 @@ pub(super) async fn settle_checks_first<F>(
     earlier: Option<Earlier>,
     mut look: impl FnMut() -> F,
     trusted: impl Fn() -> bool,
-    settle: &mut impl AsyncFnMut(Settle, &mut usize, bool) -> Result<(), String>,
+    settle: &mut impl AsyncFnMut(Settle, &mut flow::Reruns, bool) -> Result<(), String>,
 ) -> Result<StepOutcome, StepFailure>
 where
     F: std::future::Future<Output = Result<Look, StepFailure>>,
 {
-    let mut reruns = earlier.as_ref().map_or(0, |e| e.reruns);
+    let mut reruns = earlier
+        .as_ref()
+        .map_or_else(flow::Reruns::default, |e| e.reruns);
     let mut empty_looks = 0;
     let mut red: Option<StepOutcome> = None;
     loop {
@@ -403,7 +413,7 @@ where
         let again = moved && rounds < REVIEW_ROUNDS && trusted();
         if again {
             // Another commit, another set of checks.
-            reruns = 0;
+            reruns = flow::Reruns::default();
         }
         let what = match seen.state {
             "failing" => {
@@ -448,10 +458,11 @@ where
 
 /// The outcome that lets the other steps go first. `round` is set when they go
 /// again, for commits they have not read, and says how many times that makes.
-fn stand_aside(seen: &Look, reruns: usize, round: Option<usize>) -> StepOutcome {
+fn stand_aside(seen: &Look, reruns: flow::Reruns, round: Option<usize>) -> StepOutcome {
     let mut artifacts = vec![
         (LATER.into(), String::new()),
-        ("checks_reruns".into(), reruns.to_string()),
+        ("checks_reruns".into(), reruns.failed.to_string()),
+        ("checks_no_runner".into(), reruns.no_runner.to_string()),
         ("checks_head".into(), seen.head.clone()),
         ("review_rounds".into(), round.unwrap_or(0).to_string()),
     ];
@@ -555,9 +566,16 @@ async fn github_status(repo: &str, state: &RunState) -> Result<Look, StepFailure
         detail.push_str(&format!("\n── {name} ──\n"));
         match job_id(url).filter(|_| shown == 0) {
             Some(id) => {
-                let raw = git::job_log(repo, id).await.unwrap_or_else(|e| e);
-                let boiled = distil_log(&raw, 30);
-                detail.push_str(if boiled.trim().is_empty() {
+                let log = git::job_log(repo, id).await;
+                // A job that never started has no log to read.
+                let unread = !log.as_ref().is_ok_and(|l| !l.trim().is_empty());
+                let boiled = distil_log(&log.unwrap_or_else(|e| e), 30);
+                let never_ran = unread
+                    && crate::services::checkhint::no_runner(repo, std::iter::once(url.as_str()))
+                        .await;
+                detail.push_str(if never_ran {
+                    "This check never ran: GitHub had no runner free for it."
+                } else if boiled.trim().is_empty() {
                     "(could not read the log)"
                 } else {
                     &boiled

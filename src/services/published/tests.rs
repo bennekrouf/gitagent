@@ -11,6 +11,8 @@ fn view(status: &str, conclusion: &str, jobs: &[(&str, &str, &str)]) -> RunView 
                 status: (*status).into(),
                 conclusion: (*conclusion).into(),
                 url: format!("https://github.com/o/r/actions/runs/1/job/{name}"),
+                started: String::new(),
+                ended: String::new(),
             })
             .collect(),
     }
@@ -55,7 +57,7 @@ fn a_green_run_is_published_and_names_what_it_built() {
             ("release", "completed", "success"),
         ],
     );
-    let outcome = finished(&run(), "v0.1.58", &done, None).expect("published");
+    let outcome = finished(&run(), "v0.1.58", &done, None, &[]).expect("published");
     assert_eq!(outcome.summary, "v0.1.58 published — build-mac, release");
     assert!(!outcome.nothing_to_do);
 }
@@ -71,7 +73,7 @@ fn a_failed_job_is_named_with_a_rerun_of_only_the_failures() {
             ("release", "completed", "success"),
         ],
     );
-    let failure = finished(&run(), "v0.1.47", &done, None).expect_err("not published");
+    let failure = finished(&run(), "v0.1.47", &done, None, &[]).expect_err("not published");
     assert!(
         failure.message.contains("1 job failed"),
         "{}",
@@ -101,7 +103,7 @@ fn a_job_that_never_got_a_runner_counts_as_failed() {
             ("build-linux", "completed", "success"),
         ],
     );
-    let failure = finished(&run(), "v1.0.0", &done, None).expect_err("cancelled");
+    let failure = finished(&run(), "v1.0.0", &done, None, &[]).expect_err("cancelled");
     assert!(
         failure.message.contains("build-mac — cancelled"),
         "{}",
@@ -131,7 +133,7 @@ fn an_apple_agreement_to_accept_is_said_instead_of_try_again() {
     let log = "build-mac\tBuild .app + .dmg\t2026-11-14T10:25:33Z Error: HTTP status code: 403. \
                A required agreement is missing or has expired. This request requires an \
                in-effect agreement that has not been signed or has expired.";
-    let failure = finished(&run(), "v0.1.65", &done, Some(log)).expect_err("not published");
+    let failure = finished(&run(), "v0.1.65", &done, Some(log), &[]).expect_err("not published");
     assert!(
         failure.message.contains("developer.apple.com/account"),
         "{}",
@@ -162,6 +164,7 @@ fn an_unrecognised_failure_still_suggests_a_second_try() {
         "v0.1.65",
         &done,
         Some("error: linker `cc` not found"),
+        &[],
     )
     .expect_err("not published");
     assert!(
@@ -171,4 +174,104 @@ fn an_unrecognised_failure_still_suggests_a_second_try() {
     );
     assert_eq!(failure.remedies[0].label, "Re-run the failed jobs");
     assert!(known_cause("security: CSSMERR_TP_CERT_EXPIRED").is_some());
+}
+
+/// v0.1.213 of GitAgent, first attempt: no Mac was free, and the job that
+/// gathers the builds failed for want of that one.
+fn no_mac_free() -> RunView {
+    view_from_json(
+        r#"{"status":"completed","conclusion":"failure","jobs":[
+        {"name":"build-linux","status":"completed","conclusion":"success","url":"l",
+         "startedAt":"2026-12-25T08:44:49Z","completedAt":"2026-12-25T08:51:07Z"},
+        {"name":"build-mac","status":"completed","conclusion":"cancelled","url":"m",
+         "startedAt":"2026-12-25T08:44:42Z","completedAt":"2026-12-25T08:59:43Z"},
+        {"name":"build-windows","status":"completed","conclusion":"success","url":"w",
+         "startedAt":"2026-12-25T08:44:44Z","completedAt":"2026-12-25T08:55:24Z"},
+        {"name":"release","status":"completed","conclusion":"failure","url":"r",
+         "startedAt":"2026-12-25T08:59:50Z","completedAt":"2026-12-25T09:00:01Z"}]}"#,
+    )
+    .expect("parses")
+}
+
+#[test]
+fn a_job_that_failed_for_want_of_a_starved_one_is_part_of_the_shortage() {
+    let mac = ["build-mac".to_string()];
+    let log = "release\tFail when a platform is missing\t2026-12-25T09:00:00Z \
+               ##[error]Not on latest/: build-mac=cancelled.";
+    assert!(only_starved(&no_mac_free(), &mac, Some(log)));
+    assert!(only_starved(&no_mac_free(), &mac, None));
+}
+
+#[test]
+fn a_build_that_is_really_broken_is_not_taken_for_a_shortage() {
+    let mac = ["build-mac".to_string()];
+    // Nothing was starved.
+    assert!(!only_starved(&no_mac_free(), &[], None));
+
+    // Windows failed by itself, before GitHub gave up on the Mac.
+    let mut windows = no_mac_free();
+    windows.jobs[2].conclusion = "failure".into();
+    assert!(!only_starved(&windows, &mac, None));
+
+    // An error in the code, or one only a person can fix, in any log.
+    for log in [
+        "error[E0308]: mismatched types\n  --> src/a.rs:1:1",
+        "security: CSSMERR_TP_CERT_EXPIRED",
+    ] {
+        assert!(!only_starved(&no_mac_free(), &mac, Some(log)), "{log}");
+    }
+}
+
+#[test]
+fn a_release_held_for_want_of_a_runner_names_the_job() {
+    let mac = ["build-mac".to_string()];
+    let failure =
+        finished(&run(), "v0.1.213", &no_mac_free(), None, &mac).expect_err("not published");
+    assert!(
+        failure.message.contains("no runner free for build-mac"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains("second try"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(failure.remedies[0].args, ["run", "rerun", "41", "--failed"]);
+}
+
+#[tokio::test]
+async fn tries_at_a_release_build_end_and_say_so() {
+    let mut reruns = Reruns {
+        failed: 0,
+        no_runner: flow::NO_RUNNER_PAUSES.len(),
+    };
+    let why = run_again(
+        "/nowhere",
+        "41",
+        "build-mac",
+        &mut reruns,
+        &|| Trust::All,
+        &mut |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(why.contains("no runner free after 6 more tries"), "{why}");
+
+    // Turned off during a pause: nothing is started.
+    let mut reruns = Reruns {
+        failed: 0,
+        no_runner: 1,
+    };
+    let why = run_again(
+        "/nowhere",
+        "41",
+        "build-mac",
+        &mut reruns,
+        &|| Trust::Run,
+        &mut |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(why.contains("turned off") && reruns.no_runner == 1, "{why}");
 }

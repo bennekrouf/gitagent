@@ -143,7 +143,7 @@ pub(super) async fn run_script(
     let release = is_release(&command);
     let mut caught_up = None;
     let mut waited = false;
-    let mut reruns = 0;
+    let mut reruns = Reruns::default();
     loop {
         if !release {
             break;
@@ -242,6 +242,50 @@ pub(super) struct RedChecks {
     /// The error in the code a check stopped on, from its log. Running it
     /// again cannot pass then.
     pub error: Option<String>,
+    /// None of them ran: GitHub had no runner free. See `checkhint::no_runner`.
+    pub no_runner: bool,
+}
+
+/// Failed checks to run again.
+pub(crate) struct Again {
+    /// Their Actions runs, from `rerunnable`.
+    pub runs: Vec<String>,
+    /// They never ran, for want of a runner: `Reruns` counts these apart.
+    pub no_runner: bool,
+}
+
+/// How many times failed checks were run again so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Reruns {
+    /// After a run that failed.
+    pub failed: usize,
+    /// After one that found no runner.
+    pub no_runner: usize,
+}
+
+impl Reruns {
+    /// How long to wait before the next try, or why there is none.
+    pub(crate) fn pause(&self, no_runner: bool) -> Result<Duration, String> {
+        if no_runner {
+            return NO_RUNNER_PAUSES
+                .get(self.no_runner)
+                .map(|minutes| Duration::from_secs(minutes * 60))
+                .ok_or_else(|| {
+                    format!(
+                        "GitHub still had no runner free after {} more tries over several \
+                         hours, so this one is yours.",
+                        self.no_runner
+                    )
+                });
+        }
+        if self.failed >= RERUN_LIMIT {
+            return Err(format!(
+                "The failed checks were already run again {RERUN_LIMIT} times, so this \
+                 one is yours."
+            ));
+        }
+        Ok(Duration::ZERO)
+    }
 }
 
 /// The runs to start again, when that could change the result: none when the
@@ -321,6 +365,12 @@ pub(super) fn release_refused(command: &str, red: &RedChecks) -> StepFailure {
             open(),
         ),
         None if !runs.is_empty() => {
+            let why = if red.no_runner {
+                "That says nothing about the code, and no other check failed."
+            } else {
+                "The logs show no error in the code, so it may be CI itself (a timeout, a \
+                 runner that stopped, a flaky test)."
+            };
             let mut args = vec!["-c", WAIT_FOR_CHECKS, "sh", "rerun", "15", "30"];
             args.extend(runs.iter().map(String::as_str));
             let display = runs
@@ -329,11 +379,10 @@ pub(super) fn release_refused(command: &str, red: &RedChecks) -> StepFailure {
                 .collect::<Vec<_>>()
                 .join(" && ");
             (
-                "The logs show no error in the code, so it may be CI itself (no runner \
-                 available, a timeout, a flaky test). The button below runs only the failed \
-                 checks again, waits for them, and carries on with the release once they \
-                 pass."
-                    .to_string(),
+                format!(
+                    "{why} The button below runs only the failed checks again, waits for \
+                     them, and carries on with the release once they pass."
+                ),
                 Remedy {
                     display,
                     ..Remedy::new("Run the failed checks again, then release", "sh", &args)
@@ -439,6 +488,12 @@ const WAIT_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// it they are not passing by luck, and each try costs CI minutes.
 const RERUN_LIMIT: usize = 2;
 
+/// Minutes to wait before each new try at checks no runner took. A shortage
+/// passes with time and costs no CI minutes, so these tries are more than
+/// `RERUN_LIMIT` and spread out. GitHub itself looks for a runner for some 15
+/// minutes at each, so all of them make about four hours.
+pub(crate) const NO_RUNNER_PAUSES: [u64; 6] = [0, 10, 20, 30, 30, 30];
+
 /// In a trusted run, does what a person would about the checks of `pr` (`#92`)
 /// and returns once none is running: starts the failed ones of `rerun` again
 /// (Trust all only: anywhere else they are the person's),
@@ -452,8 +507,8 @@ const RERUN_LIMIT: usize = 2;
 pub(crate) async fn settle_checks(
     repo: &str,
     pr: &str,
-    rerun: Option<Vec<String>>,
-    reruns: &mut usize,
+    rerun: Option<Again>,
+    reruns: &mut Reruns,
     wait: bool,
     head: Option<&str>,
     trust: &dyn Fn() -> Trust,
@@ -463,24 +518,49 @@ pub(crate) async fn settle_checks(
         None if !wait => {}
         None => on_line(&format!("Waiting for the checks of {pr}, then going on.")),
         // Nothing a re-run would change.
-        Some(runs) if runs.is_empty() || trust() != Trust::All => return Err(String::new()),
-        Some(_) if *reruns >= RERUN_LIMIT => {
-            return Err(format!(
-                "The failed checks were already run again {RERUN_LIMIT} times, so this \
-                 one is yours."
-            ));
-        }
-        Some(runs) => {
+        Some(again) if again.runs.is_empty() || trust() != Trust::All => return Err(String::new()),
+        Some(Again { runs, no_runner }) => {
+            let pause = reruns.pause(no_runner)?;
+            if wait && !pause.is_zero() {
+                on_line(&format!(
+                    "GitHub had no runner free for the checks of {pr}. Trying again in {} \
+                     minutes.",
+                    pause.as_secs() / 60
+                ));
+                if !sleep_trusted(pause, trust, on_line).await {
+                    return Err("The wait for a free runner stopped: Trust all was turned \
+                                off."
+                        .into());
+                }
+                // Someone may have run them again, or pushed, meanwhile: the
+                // caller reads what is there now.
+                if let Some((rollup, now)) = read_checks(repo, pr).await {
+                    let red = crate::services::probe::rollup(&rollup)
+                        == crate::services::probe::Checks::Failing;
+                    if !red || head.is_some_and(|h| h != now) {
+                        return Ok(());
+                    }
+                }
+            }
             let gh = |args: Vec<String>| async move {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 git::run(repo, "gh", &args).await
             };
             match rerun_failed(&runs, gh).await {
                 Ok(true) => {
-                    *reruns += 1;
+                    let (tries, limit) = if no_runner {
+                        (&mut reruns.no_runner, NO_RUNNER_PAUSES.len())
+                    } else {
+                        (&mut reruns.failed, RERUN_LIMIT)
+                    };
+                    *tries += 1;
+                    let why = if no_runner {
+                        ", which no runner had taken,"
+                    } else {
+                        ""
+                    };
                     on_line(&format!(
-                        "Running the failed checks of {pr} again \
-                         ({reruns} of {RERUN_LIMIT})."
+                        "Running the failed checks of {pr}{why} again ({tries} of {limit})."
                     ));
                 }
                 Ok(false) => on_line(&format!(
@@ -518,9 +598,37 @@ pub(crate) async fn settle_checks(
     }
 }
 
+/// Sleeps for `pause`: `false` as soon as Trust all is turned off.
+pub(crate) async fn sleep_trusted(
+    pause: Duration,
+    trust: &dyn Fn() -> Trust,
+    on_line: &mut dyn FnMut(&str),
+) -> bool {
+    let until = Instant::now() + pause;
+    let mut said = Instant::now();
+    loop {
+        if trust() != Trust::All {
+            return false;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        // A client following the run over MCP reads silence as a hang.
+        if said.elapsed() > Duration::from_secs(5 * 60) {
+            on_line(&format!(
+                "Trying again in about {} minutes.",
+                left.as_secs().div_ceil(60)
+            ));
+            said = Instant::now();
+        }
+        tokio::time::sleep(left.min(Duration::from_secs(5))).await;
+    }
+}
+
 /// Starts the failed checks of `runs` again: whether any was started. `false`
 /// when every run is still going, which `gh` refuses to restart.
-pub(super) async fn rerun_failed<F>(
+pub(crate) async fn rerun_failed<F>(
     runs: &[String],
     gh: impl Fn(Vec<String>) -> F,
 ) -> Result<bool, String>
@@ -557,7 +665,7 @@ enum Verdict {
         /// The runs whose failed checks may pass a second time, empty when
         /// the code is at fault or they are not Actions runs. `None` when
         /// nothing failed: the checks are only not finished.
-        rerun: Option<Vec<String>>,
+        rerun: Option<Again>,
     },
 }
 
@@ -591,15 +699,25 @@ async fn checks_verdict(repo: &str, command: &str) -> Verdict {
     };
     let failed = crate::services::probe::failed_checks(rollup);
     let error = error_in_code(repo, &failed).await;
+    let no_runner = error.is_none()
+        && crate::services::checkhint::no_runner(repo, failed.iter().map(|c| c.url.as_str())).await;
     let red = RedChecks {
+        reason: if no_runner {
+            never_ran(&newest, since.as_deref(), &failed)
+        } else {
+            reason
+        },
         pr: newest,
-        reason,
         failed,
         error,
+        no_runner,
     };
     Verdict::Held {
         failure: release_refused(command, &red),
-        rerun: Some(rerunnable(&red.failed, red.error.as_deref())),
+        rerun: Some(Again {
+            runs: rerunnable(&red.failed, red.error.as_deref()),
+            no_runner: red.no_runner,
+        }),
         pr: red.pr,
     }
 }
@@ -746,6 +864,18 @@ pub(super) fn red_reason(
         "{pr}, the newest pull request merged{since}, failed its checks ({}).",
         names.join(", ")
     ))
+}
+
+/// `red_reason` for checks that found no runner: they did not fail, and
+/// saying so sent people looking for a bug that isn't there.
+pub(super) fn never_ran(pr: &str, since: Option<&str>, failed: &[FailedCheck]) -> String {
+    let names: Vec<&str> = failed.iter().map(|f| f.name.as_str()).collect();
+    let since = since.map_or(String::new(), |t| format!(" since {t}"));
+    format!(
+        "some checks of {pr}, the newest pull request merged{since}, never ran, because \
+         GitHub had no runner free for them ({}).",
+        names.join(", ")
+    )
 }
 
 /// The tag HEAD already is, when nothing has been committed since the last

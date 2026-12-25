@@ -13,10 +13,11 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use super::flow::{StepFailure, StepOutcome};
+use super::flow::{self, Reruns, StepFailure, StepOutcome};
 use super::forge::{self, Forge};
 use super::git;
 use super::graph::Remedy;
+use super::trusted::Trust;
 
 /// How long the run is given to appear after the tag was pushed.
 const APPEAR: Duration = Duration::from_secs(120);
@@ -44,6 +45,9 @@ pub(crate) struct Job {
     pub status: String,
     pub conclusion: String,
     pub url: String,
+    /// `2026-12-25T08:59:50Z`, as GitHub gives them: they sort as text.
+    pub started: String,
+    pub ended: String,
 }
 
 impl Job {
@@ -105,13 +109,20 @@ pub(crate) fn view_from_json(json: &str) -> Option<RunView> {
                 status: text(&j["status"]),
                 conclusion: text(&j["conclusion"]),
                 url: text(&j["url"]),
+                started: text(&j["startedAt"]),
+                ended: text(&j["completedAt"]),
             })
             .collect(),
     })
 }
 
-/// Follows the build the version tag on HEAD started, until it finishes.
-pub async fn watch(repo: &str, on_line: &mut dyn FnMut(&str)) -> Result<StepOutcome, StepFailure> {
+/// Follows the build the version tag on HEAD started, until it finishes. Under
+/// Trust all, jobs GitHub had no runner free for are run again.
+pub async fn watch(
+    repo: &str,
+    trust: &dyn Fn() -> Trust,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<StepOutcome, StepFailure> {
     let forge = match git::remote_url(repo).await {
         Some(url) => forge::detect(&url),
         None => Forge::None,
@@ -146,6 +157,7 @@ pub async fn watch(repo: &str, on_line: &mut dyn FnMut(&str)) -> Result<StepOutc
     // A release build takes tens of minutes, and every look costs a call
     // against the hourly GitHub budget: looks start at 30 s and stretch to 3 min.
     let mut backoff = super::poll::Backoff::build();
+    let mut reruns = Reruns::default();
     loop {
         let view = match look(repo, &run.id).await {
             Some(view) => {
@@ -187,7 +199,23 @@ pub async fn watch(repo: &str, on_line: &mut dyn FnMut(&str)) -> Result<StepOutc
             } else {
                 None
             };
-            return finished(&run, &tag, &view, log.as_deref());
+            let starved = starved_jobs(repo, &view, log.as_deref()).await;
+            let mut end = finished(&run, &tag, &view, log.as_deref(), &starved);
+            // Without Trust all, the button is the person's to press.
+            if let (Err(failure), false, Trust::All) = (&mut end, starved.is_empty(), trust()) {
+                let names = starved.join(", ");
+                match run_again(repo, &run.id, &names, &mut reruns, trust, on_line).await {
+                    Ok(()) => {
+                        seen.clear();
+                        running_since.clear();
+                        backoff = super::poll::Backoff::build();
+                        said = Instant::now();
+                        continue;
+                    }
+                    Err(why) => failure.message.push_str(&format!("\n\n{why}")),
+                }
+            }
+            return end;
         }
         if said.elapsed() > QUIET {
             let open: Vec<String> = view
@@ -226,6 +254,93 @@ pub async fn watch(repo: &str, on_line: &mut dyn FnMut(&str)) -> Result<StepOutc
 
         backoff.sleep().await;
     }
+}
+
+/// The jobs GitHub had no runner free for, when nothing else went wrong: empty
+/// otherwise, so that a build that is really broken is not run again.
+async fn starved_jobs(repo: &str, view: &RunView, log: Option<&str>) -> Vec<String> {
+    let mut starved = vec![];
+    for job in view.jobs.iter().filter(|j| j.failed()) {
+        if super::checkhint::no_runner(repo, std::iter::once(job.url.as_str())).await {
+            starved.push(job.name.clone());
+        }
+    }
+    if only_starved(view, &starved, log) {
+        starved
+    } else {
+        vec![]
+    }
+}
+
+/// Whether every failed job either is in `starved` or began after GitHub gave
+/// up on one that is: a job that gathers the builds fails for want of the
+/// missing one, and passes once it is there.
+fn only_starved(view: &RunView, starved: &[String], log: Option<&str>) -> bool {
+    let gave_up = view
+        .jobs
+        .iter()
+        .filter(|j| starved.contains(&j.name))
+        .map(|j| j.ended.as_str())
+        .max()
+        .unwrap_or_default();
+    let broken =
+        log.is_some_and(|l| known_cause(l).is_some() || super::checkhint::code_error(l).is_some());
+    !gave_up.is_empty()
+        && !broken
+        && view
+            .jobs
+            .iter()
+            .filter(|j| j.failed() && !starved.contains(&j.name))
+            .all(|j| j.started.as_str() >= gave_up)
+}
+
+/// Starts run `id` again after the pause a shortage calls for. `Ok` when it is
+/// to be followed again, `Err` with why it is the person's turn.
+async fn run_again(
+    repo: &str,
+    id: &str,
+    names: &str,
+    reruns: &mut Reruns,
+    trust: &dyn Fn() -> Trust,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let pause = reruns.pause(true)?;
+    if !pause.is_zero() {
+        on_line(&format!(
+            "GitHub had no runner free for {names}. Trying again in {} minutes.",
+            pause.as_secs() / 60
+        ));
+        if !flow::sleep_trusted(pause, trust, on_line).await {
+            return Err(
+                "The wait for a free runner stopped: Trust all was turned off.".to_string(),
+            );
+        }
+        // Someone may have run it again meanwhile: what is there now counts.
+        if let Some(now) = look(repo, id).await {
+            if now.status != "completed" || now.conclusion == "success" {
+                return Ok(());
+            }
+        }
+    }
+    let gh = |args: Vec<String>| async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        git::run(repo, "gh", &args).await
+    };
+    match flow::rerun_failed(&[id.to_string()], gh).await {
+        Ok(true) => {
+            reruns.no_runner += 1;
+            on_line(&format!(
+                "Running {names} again, which no runner had taken ({} of {}).",
+                reruns.no_runner,
+                flow::NO_RUNNER_PAUSES.len()
+            ));
+        }
+        Ok(false) => on_line("The build is already running again: following it."),
+        Err(e) => return Err(format!("The build could not be run again: {e}")),
+    }
+    // GitHub takes a moment to show it as queued.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    Ok(())
 }
 
 /// A failure a re-run cannot fix, recognised from what the failed jobs logged.
@@ -275,12 +390,14 @@ pub(crate) fn known_cause(log: &str) -> Option<KnownCause> {
 }
 
 /// What a completed run says about the release. `log` is what the failed
-/// jobs printed, when it could be read.
+/// jobs printed, when it could be read, and `starved` the jobs that failed only
+/// for want of a runner.
 fn finished(
     run: &RunRef,
     tag: &str,
     view: &RunView,
     log: Option<&str>,
+    starved: &[String],
 ) -> Result<StepOutcome, StepFailure> {
     let failed: Vec<&Job> = view.jobs.iter().filter(|j| j.failed()).collect();
     if view.conclusion == "success" && failed.is_empty() {
@@ -308,11 +425,15 @@ fn finished(
         .join("\n");
     let cause = log.and_then(known_cause);
     let advice = match cause {
-        Some(cause) => cause.why,
-        None => {
-            "A job that never got a runner, or failed installing a tool, usually passes \
-             on a second try."
-        }
+        Some(cause) => cause.why.to_string(),
+        None if !starved.is_empty() => format!(
+            "GitHub had no runner free for {}, which never ran: that says nothing about the \
+             code. Run it again now, or later if there is still none.",
+            starved.join(", ")
+        ),
+        None => "A job that failed installing a tool, or lost its runner, usually passes on a \
+                 second try."
+            .to_string(),
     };
     Err(StepFailure {
         message: format!(
